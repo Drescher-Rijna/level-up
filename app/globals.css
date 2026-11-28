@@ -3557,13 +3557,13 @@ a {
   padding: 9px 0;
 }
 
-.skate-triple-slot + .skate-triple-slot {
+.skate-superset-trick + .skate-superset-trick {
   border-top: 1px solid #282e27;
   padding-top: 9px;
 }
 
-.skate-triple-slot-label,
-.skate-schedule-trick-group > p {
+.skate-superset-trick-label,
+.skate-schedule-trick-slot > p {
   margin: 0;
   color: var(--skate-text-muted);
   font-size: 10px;
@@ -3776,13 +3776,13 @@ a {
   gap: 6px;
 }
 
-.skate-schedule-trick-group {
+.skate-schedule-trick-slot {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.skate-schedule-trick-group + .skate-schedule-trick-group {
+.skate-schedule-trick-slot + .skate-schedule-trick-slot {
   margin-top: 5px;
 }
 

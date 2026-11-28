@@ -23,10 +23,16 @@ export type GeneratedSupersetSlot = {
   second: EligibleTrickStance | null;
 };
 
+export type GeneratedSuperset = [
+  GeneratedSupersetSlot,
+  GeneratedSupersetSlot,
+  GeneratedSupersetSlot,
+];
+
 export type GeneratedCycleSession = {
   sessionNumber: number;
-  supersetA: GeneratedSupersetSlot[];
-  supersetB: GeneratedSupersetSlot[];
+  supersetA: GeneratedSuperset;
+  supersetB: GeneratedSuperset;
 };
 
 type DifficultyScales = Map<SkateStance, { min: number; max: number }>;
@@ -57,35 +63,17 @@ function buildPairRows(
   second: EligibleTrickStance[],
   random: () => number,
 ): GeneratedSupersetSlot[] {
+  const firstByTrick = new Map(first.map((assignment) => [assignment.trickId, assignment]));
   const secondByTrick = new Map(second.map((assignment) => [assignment.trickId, assignment]));
-  const matchedIds = new Set<string>();
-  const rows: GeneratedSupersetSlot[] = [];
-
-  for (const assignment of shuffle(first, random)) {
-    const mirror = secondByTrick.get(assignment.trickId);
-    if (!mirror) continue;
-    matchedIds.add(assignment.trickId);
-    rows.push({ first: assignment, second: mirror });
-  }
-
-  const unmatchedFirst = shuffle(
-    first.filter((assignment) => !matchedIds.has(assignment.trickId)),
+  const trickIds = shuffle(
+    [...new Set([...firstByTrick.keys(), ...secondByTrick.keys()])],
     random,
   );
-  const unmatchedSecond = shuffle(
-    second.filter((assignment) => !matchedIds.has(assignment.trickId)),
-    random,
-  );
-  const unmatchedCount = Math.max(unmatchedFirst.length, unmatchedSecond.length);
 
-  for (let index = 0; index < unmatchedCount; index += 1) {
-    rows.push({
-      first: unmatchedFirst[index] ?? null,
-      second: unmatchedSecond[index] ?? null,
-    });
-  }
-
-  return rows;
+  return trickIds.map((trickId) => ({
+    first: firstByTrick.get(trickId) ?? null,
+    second: secondByTrick.get(trickId) ?? null,
+  }));
 }
 
 function createDifficultyScales(assignments: EligibleTrickStance[]): DifficultyScales {
@@ -148,15 +136,15 @@ function stanceDifficultySpread(
   return spreadFor(firstStance) + spreadFor(secondStance);
 }
 
-function groupByAffinityAndDifficulty(
+function buildAffinityTriples(
   rows: GeneratedSupersetSlot[],
   firstStance: SkateStance,
   secondStance: SkateStance,
   scales: DifficultyScales,
   random: () => number,
-): GeneratedSupersetSlot[][] {
+): GeneratedSuperset[] {
   const remaining = shuffle(rows, random);
-  const groups: GeneratedSupersetSlot[][] = [];
+  const triples: GeneratedSuperset[] = [];
 
   while (remaining.length >= 3) {
     let bestAffinity = Number.NEGATIVE_INFINITY;
@@ -167,10 +155,10 @@ function groupByAffinityAndDifficulty(
       for (let second = first + 1; second < remaining.length - 1; second += 1) {
         for (let third = second + 1; third < remaining.length; third += 1) {
           const indexes: [number, number, number] = [first, second, third];
-          const group = indexes.map((index) => remaining[index]);
-          const affinity = affinityOverlapScore(group);
+          const triple = indexes.map((index) => remaining[index]);
+          const affinity = affinityOverlapScore(triple);
           const difficultySpread = stanceDifficultySpread(
-            group,
+            triple,
             firstStance,
             secondStance,
             scales,
@@ -192,87 +180,125 @@ function groupByAffinityAndDifficulty(
     }
 
     const selected = candidates[Math.floor(randomValue(random) * candidates.length)];
-    if (!selected) throw new Error("Could not form a trick group.");
-    groups.push(selected.map((index) => remaining[index]));
+    if (!selected) throw new Error("Could not form a three-trick superset.");
+    const [first, second, third] = selected.map((index) => remaining[index]);
+    if (!first || !second || !third) throw new Error("Could not fill all three trick slots.");
+    triples.push([first, second, third]);
     for (const index of [...selected].sort((a, b) => b - a)) {
       remaining.splice(index, 1);
     }
   }
 
-  if (remaining.length) groups.push(remaining);
-  return groups;
+  if (remaining.length) {
+    const triple = [...remaining];
+    while (triple.length < 3) {
+      triple.push(remaining[Math.floor(randomValue(random) * remaining.length)]);
+    }
+    const [first, second, third] = triple;
+    if (!first || !second || !third) throw new Error("Could not fill all three trick slots.");
+    triples.push([first, second, third]);
+  }
+  return triples;
 }
 
-function groupDifficultyLoad(
-  group: GeneratedSupersetSlot[],
+function tripleDifficultyLoad(
+  triple: GeneratedSuperset,
   scales: DifficultyScales,
 ) {
-  const stanceScores = group.flatMap((row) => rowAssignments(row))
+  const stanceScores = triple.flatMap((row) => rowAssignments(row))
     .map((assignment) => normalizedDifficulty(assignment, scales));
   if (!stanceScores.length) return 0;
   return stanceScores.reduce((total, score) => total + score, 0) / stanceScores.length;
 }
 
-function groupTrickIds(group: GeneratedSupersetSlot[]) {
-  return new Set(group.flatMap((row) => rowAssignments(row).map((assignment) => assignment.trickId)));
+function tripleTrickIds(triple: GeneratedSuperset) {
+  return new Set(triple.flatMap((row) => rowAssignments(row).map((assignment) => assignment.trickId)));
 }
 
-function groupsShareTrick(first: GeneratedSupersetSlot[], second: GeneratedSupersetSlot[]) {
-  const firstIds = groupTrickIds(first);
+function triplesShareTrick(first: GeneratedSuperset, second: GeneratedSuperset) {
+  const firstIds = tripleTrickIds(first);
   return second.some((row) =>
     rowAssignments(row).some((assignment) => firstIds.has(assignment.trickId)),
   );
 }
 
-function arrangeSessionGroups(
-  supersetAGroups: GeneratedSupersetSlot[][],
-  supersetBGroups: GeneratedSupersetSlot[][],
+function arrangeSupersetTriples(
+  supersetATriples: GeneratedSuperset[],
+  supersetBTriples: GeneratedSuperset[],
   scales: DifficultyScales,
   random: () => number,
 ) {
-  const remainingA = shuffle(supersetAGroups, random);
-  const remainingB = shuffle(supersetBGroups, random);
+  if (!supersetATriples.length || !supersetBTriples.length) {
+    throw new Error(
+      "Each superset needs at least one eligible trick in its stance pair to fill all three trick slots.",
+    );
+  }
+
+  const remainingA = shuffle(supersetATriples, random);
+  const remainingB = shuffle(supersetBTriples, random);
+  const repeatA = shuffle(supersetATriples, random);
+  const repeatB = shuffle(supersetBTriples, random);
   const sessionCount = Math.max(remainingA.length, remainingB.length);
+  const totalLoad = (triples: GeneratedSuperset[]) => {
+    const knownLoad = triples.reduce(
+      (total, triple) => total + tripleDifficultyLoad(triple, scales),
+      0,
+    );
+    const averageLoad = knownLoad / triples.length;
+    return knownLoad + (sessionCount - triples.length) * averageLoad;
+  };
   const targetLoad = sessionCount
-    ? (
-      remainingA.reduce((total, group) => total + groupDifficultyLoad(group, scales), 0)
-      + remainingB.reduce((total, group) => total + groupDifficultyLoad(group, scales), 0)
-    ) / sessionCount
+    ? (totalLoad(remainingA) + totalLoad(remainingB)) / sessionCount
     : 0;
-  const sessions: { supersetA: GeneratedSupersetSlot[]; supersetB: GeneratedSupersetSlot[] }[] = [];
+  const sessions: { supersetA: GeneratedSuperset; supersetB: GeneratedSuperset }[] = [];
 
-  while (remainingA.length || remainingB.length) {
+  for (let sessionIndex = 0; sessionIndex < sessionCount; sessionIndex += 1) {
     let bestCost = Number.POSITIVE_INFINITY;
-    let bestPairs: { aIndex: number | null; bIndex: number | null }[] = [];
-    const aCandidates: (number | null)[] = remainingA.length
-      ? remainingA.map((_, index) => index)
-      : [null];
-    const bCandidates: (number | null)[] = remainingB.length
-      ? remainingB.map((_, index) => index)
-      : [null];
+    let bestPairs: {
+      aIndex: number | null;
+      bIndex: number | null;
+      tripleA: GeneratedSuperset;
+      tripleB: GeneratedSuperset;
+    }[] = [];
+    const aCandidates = remainingA.length
+      ? remainingA.map((triple, index) => ({ index, triple }))
+      : repeatA.map((triple) => ({ index: null, triple }));
+    const bCandidates = remainingB.length
+      ? remainingB.map((triple, index) => ({ index, triple }))
+      : repeatB.map((triple) => ({ index: null, triple }));
 
-    for (const aIndex of aCandidates) {
-      for (const bIndex of bCandidates) {
-        const groupA = aIndex === null ? [] : remainingA[aIndex];
-        const groupB = bIndex === null ? [] : remainingB[bIndex];
-        const load = groupDifficultyLoad(groupA, scales) + groupDifficultyLoad(groupB, scales);
-        const repeatedTrickPenalty = groupsShareTrick(groupA, groupB) ? 100 : 0;
+    for (const candidateA of aCandidates) {
+      for (const candidateB of bCandidates) {
+        const { triple: tripleA } = candidateA;
+        const { triple: tripleB } = candidateB;
+        const load = tripleDifficultyLoad(tripleA, scales) + tripleDifficultyLoad(tripleB, scales);
+        const repeatedTrickPenalty = triplesShareTrick(tripleA, tripleB) ? 100 : 0;
         const cost = Math.abs(load - targetLoad) + repeatedTrickPenalty;
 
         if (cost < bestCost) {
           bestCost = cost;
-          bestPairs = [{ aIndex, bIndex }];
+          bestPairs = [{
+            aIndex: candidateA.index,
+            bIndex: candidateB.index,
+            tripleA,
+            tripleB,
+          }];
         } else if (cost === bestCost) {
-          bestPairs.push({ aIndex, bIndex });
+          bestPairs.push({
+            aIndex: candidateA.index,
+            bIndex: candidateB.index,
+            tripleA,
+            tripleB,
+          });
         }
       }
     }
 
     const choice = bestPairs[Math.floor(randomValue(random) * bestPairs.length)];
     if (!choice) throw new Error("Could not arrange the cycle sessions.");
-    const groupA = choice.aIndex === null ? [] : remainingA.splice(choice.aIndex, 1)[0];
-    const groupB = choice.bIndex === null ? [] : remainingB.splice(choice.bIndex, 1)[0];
-    sessions.push({ supersetA: groupA, supersetB: groupB });
+    if (choice.aIndex !== null) remainingA.splice(choice.aIndex, 1);
+    if (choice.bIndex !== null) remainingB.splice(choice.bIndex, 1);
+    sessions.push({ supersetA: choice.tripleA, supersetB: choice.tripleB });
   }
 
   return sessions;
@@ -307,23 +333,23 @@ export function generateCycleSessions(
     assignmentsByStance.get("Fakie") ?? [],
     random,
   );
-  const supersetAGroups = groupByAffinityAndDifficulty(
+  const supersetATriples = buildAffinityTriples(
     supersetARows,
     "Regular",
     "Switch",
     scales,
     random,
   );
-  const supersetBGroups = groupByAffinityAndDifficulty(
+  const supersetBTriples = buildAffinityTriples(
     supersetBRows,
     "Nollie",
     "Fakie",
     scales,
     random,
   );
-  const arrangedSessions = arrangeSessionGroups(
-    supersetAGroups,
-    supersetBGroups,
+  const arrangedSessions = arrangeSupersetTriples(
+    supersetATriples,
+    supersetBTriples,
     scales,
     random,
   );

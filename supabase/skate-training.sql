@@ -589,12 +589,12 @@ begin
     raise exception 'Cycle sessions must be an array.';
   end if;
 
-  select ceil(greatest(
-    count(*) filter (where eligibility.stance_id = 'Regular'),
-    count(*) filter (where eligibility.stance_id = 'Switch'),
-    count(*) filter (where eligibility.stance_id = 'Nollie'),
-    count(*) filter (where eligibility.stance_id = 'Fakie')
-  ) / 3.0)::integer, count(*)
+  select greatest(
+    ceil(count(distinct eligibility.trick_id)
+      filter (where eligibility.stance_id in ('Regular', 'Switch')) / 3.0)::integer,
+    ceil(count(distinct eligibility.trick_id)
+      filter (where eligibility.stance_id in ('Nollie', 'Fakie')) / 3.0)::integer
+  ), count(*)
   into expected_sessions, expected_combinations
   from public.skate_cycle_eligible_combinations eligibility
   where eligibility.cycle_id = p_cycle_id;
@@ -623,7 +623,7 @@ begin
   );
   if expected_sessions = 0 or supplied_sessions <> expected_sessions
      or supplied_sessions <> distinct_sessions then
-    raise exception 'Generate one session for every group of up to three eligible stance slots.';
+    raise exception 'The session count does not match the eligible trick catalogue.';
   end if;
 
   if exists (
@@ -682,9 +682,9 @@ begin
     trick_id uuid
   );
 
-  if supplied_combinations <> expected_combinations
+  if supplied_combinations < expected_combinations
      or distinct_combinations <> expected_combinations then
-    raise exception 'A cycle must include every eligible trick and stance exactly once.';
+    raise exception 'A cycle must include every eligible trick and stance at least once.';
   end if;
 
   if supplied_assignments <> supplied_sessions * 12
@@ -738,8 +738,30 @@ begin
          group by session.session_number, assignment.superset, assignment.slot_number, assignment.stance_id
        ) duplicated_slots
        where assignment_count <> 1
+       union all
+       select 1
+       from (
+         select
+           session.session_number,
+           assignment.superset,
+           assignment.slot_number,
+           count(*) filter (where assignment.trick_id is not null) as occupied_count,
+           count(distinct assignment.trick_id) as distinct_tricks
+         from jsonb_to_recordset(p_sessions) as session(
+           session_number integer,
+           assignments jsonb
+         )
+         cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+           superset text,
+           slot_number integer,
+           stance_id text,
+           trick_id uuid
+         )
+         group by session.session_number, assignment.superset, assignment.slot_number
+       ) invalid_slots
+       where occupied_count = 0 or distinct_tricks > 1
      ) then
-    raise exception 'Each session must define every stance slot exactly once.';
+    raise exception 'Each superset slot must contain one trick, and all three slots must be occupied.';
   end if;
 
   if exists (
