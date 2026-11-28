@@ -36,6 +36,7 @@ import {
   createSkateLevelLabel,
   createSkateMetaSkill,
   deleteSkateCycleDraft,
+  deleteUnusedSkateCycle,
   deleteSkateLevelLabel,
   deleteSkateMetaSkill,
   loadSkateTrainingData,
@@ -990,6 +991,15 @@ export default function SkateTrainingApp({
   }
 
   const completedSessions = data.cycleSessions.filter((session) => session.status === "completed").length;
+  const hasCycleSessionDraft = data.sessionDrafts.some((draft) =>
+    data.cycleSessions.some((session) => session.id === draft.cycle_session_id),
+  );
+  const canDeleteUnusedCycle = Boolean(
+    activeCycle
+    && completedSessions === 0
+    && data.cycleSessions.every((session) => session.status === "planned")
+    && !hasCycleSessionDraft,
+  );
   const currentCycleMeta = data.metaSkills.find((skill) => skill.id === currentCycle?.meta_skill_id);
   const scheduleSessions = data.cycleSessions;
   const assignmentsBySession = data.cycleSessionTricks;
@@ -1125,6 +1135,23 @@ export default function SkateTrainingApp({
                 <ProgressMeter value={completedSessions} max={data.cycleSessions.length} />
                 <p className="skate-cycle-count">{completedSessions} of {data.cycleSessions.length} sessions complete · {activeCycle.eligible_combinations} combinations</p>
                 <CycleSchedule data={data} sessions={scheduleSessions} assignments={assignmentsBySession} />
+                {canDeleteUnusedCycle ? (
+                  <button
+                    className="skate-text-button is-danger"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      if (window.confirm("Delete this unused cycle and its schedule? You can create a replacement immediately.")) {
+                        void runMutation(
+                          () => deleteUnusedSkateCycle(activeCycle.id),
+                          "Unused cycle deleted. You can now create a replacement.",
+                        );
+                      }
+                    }}
+                  >
+                    <Trash2 size={16} /> Delete unused cycle
+                  </button>
+                ) : null}
               </section>
             ) : draftCycle ? (
               <section className="skate-card">
@@ -1175,7 +1202,7 @@ export default function SkateTrainingApp({
                     </select>
                     <div className="skate-cycle-explanation">
                       <strong>{eligibleCombinationCount} eligible combinations</strong>
-                      <span>Distributed into complete sessions, including empty stance slots when counts are uneven.</span>
+                      <span>Matching tricks pair where possible; otherwise, any remaining eligible trick in that stance fills the slot. A stance slot stays empty only when that stance has fewer eligible combinations.</span>
                     </div>
                     <button className="skate-button skate-button-primary" type="button" disabled={busy || eligibleCombinationCount === 0} onClick={() => void generateCycle(false)}>
                       <Layers3 size={18} /> {busy ? "Generating..." : "Generate complete cycle"}

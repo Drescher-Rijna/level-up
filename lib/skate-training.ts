@@ -340,6 +340,11 @@ export async function deleteSkateCycleDraft(cycleId: string) {
   requireSuccess(result, "Could not delete cycle draft");
 }
 
+export async function deleteUnusedSkateCycle(cycleId: string) {
+  const result = await getClient().rpc("delete_unused_skate_cycle", { p_cycle_id: cycleId });
+  requireSuccess(result, "Could not delete unused cycle");
+}
+
 export async function saveSkateSessionDraft(
   cycleSessionId: string,
   results: SkateSessionDraftResult[],

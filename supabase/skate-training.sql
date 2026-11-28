@@ -896,6 +896,54 @@ begin
 end;
 $$;
 
+create or replace function public.delete_unused_skate_cycle(p_cycle_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  current_user_id uuid := auth.uid();
+begin
+  if current_user_id is null then raise exception 'Sign in is required.'; end if;
+
+  perform 1
+  from public.skate_cycles cycle
+  where cycle.id = p_cycle_id
+    and cycle.user_id = current_user_id
+    and cycle.status = 'active'
+  for update;
+  if not found then raise exception 'The active cycle was not found.'; end if;
+
+  if exists (
+    select 1
+    from public.skate_practice_sessions practice
+    where practice.cycle_id = p_cycle_id
+      and practice.user_id = current_user_id
+  ) or exists (
+    select 1
+    from public.skate_cycle_session_drafts draft
+    join public.skate_cycle_sessions cycle_session
+      on cycle_session.id = draft.cycle_session_id
+    where cycle_session.cycle_id = p_cycle_id
+      and draft.user_id = current_user_id
+  ) or exists (
+    select 1
+    from public.skate_cycle_sessions cycle_session
+    where cycle_session.cycle_id = p_cycle_id
+      and cycle_session.status <> 'planned'
+  ) then
+    raise exception 'Only an unused active cycle can be deleted.';
+  end if;
+
+  delete from public.skate_cycles
+  where id = p_cycle_id
+    and user_id = current_user_id
+    and status = 'active';
+  if not found then raise exception 'The active cycle could not be deleted.'; end if;
+end;
+$$;
+
 create or replace function public.validate_skate_session_results(
   p_user_id uuid,
   p_cycle_session_id uuid,
@@ -1378,6 +1426,7 @@ revoke all on function public.create_skate_cycle_draft(uuid, jsonb) from public;
 revoke all on function public.regenerate_skate_cycle_draft(uuid, jsonb) from public;
 revoke all on function public.confirm_skate_cycle(uuid) from public;
 revoke all on function public.delete_skate_cycle_draft(uuid) from public;
+revoke all on function public.delete_unused_skate_cycle(uuid) from public;
 revoke all on function public.save_skate_session_draft(uuid, jsonb, integer, text) from public;
 revoke all on function public.complete_skate_session(uuid, integer, text, jsonb) from public;
 revoke all on function public.set_skate_trick_eligibility(uuid, boolean) from public;
@@ -1386,6 +1435,7 @@ grant execute on function public.create_skate_cycle_draft(uuid, jsonb) to authen
 grant execute on function public.regenerate_skate_cycle_draft(uuid, jsonb) to authenticated;
 grant execute on function public.confirm_skate_cycle(uuid) to authenticated;
 grant execute on function public.delete_skate_cycle_draft(uuid) to authenticated;
+grant execute on function public.delete_unused_skate_cycle(uuid) to authenticated;
 grant execute on function public.save_skate_session_draft(uuid, jsonb, integer, text) to authenticated;
 grant execute on function public.complete_skate_session(uuid, integer, text, jsonb) to authenticated;
 grant execute on function public.set_skate_trick_eligibility(uuid, boolean) to authenticated;

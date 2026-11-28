@@ -7,6 +7,7 @@ A mobile-first skateboarding training app for deliberate practice, alongside the
 The skate area is organized into **Sessions**, **Cycles**, **Tricks**, and **Settings**:
 
 - Generate a complete cycle from every eligible trick/stance combination, review its arrangement, then confirm it.
+- If an unused confirmed cycle needs changes, delete it safely and generate a replacement.
 - Log landed attempts by set. Session results are saved as drafts and progression advances automatically when the benchmark is met in at least two sets.
 - Manage per-stance eligibility and progression sequences without deleting historical practice or progression data.
 - Create reusable meta-skills and level labels, and configure session defaults.
