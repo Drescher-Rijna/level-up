@@ -172,10 +172,8 @@ function cyclePayload(sessions: GeneratedCycleSession[]): CycleRpcSession[] {
       const supersetA = session.supersetA[slot];
       const supersetB = session.supersetB[slot];
       assignments.push(
-        { superset: "A", slot_number: slot + 1, stance_id: "Regular", trick_id: supersetA?.first?.trickId ?? null },
-        { superset: "A", slot_number: slot + 1, stance_id: "Switch", trick_id: supersetA?.second?.trickId ?? null },
-        { superset: "B", slot_number: slot + 1, stance_id: "Nollie", trick_id: supersetB?.first?.trickId ?? null },
-        { superset: "B", slot_number: slot + 1, stance_id: "Fakie", trick_id: supersetB?.second?.trickId ?? null },
+        { superset: "A", slot_number: slot + 1, stance_id: supersetA.stance, trick_id: supersetA.trickId },
+        { superset: "B", slot_number: slot + 1, stance_id: supersetB.stance, trick_id: supersetB.trickId },
       );
     }
     return { session_number: session.sessionNumber, assignments };
@@ -305,23 +303,13 @@ function CycleSchedule({
         const renderTrick = (
           superset: "A" | "B",
           slotNumber: number,
-          stanceA: StanceId,
-          stanceB: StanceId,
         ) => {
-          const first = slots.find((assignment) =>
+          const trickAssignments = slots.filter((assignment) =>
             assignment.superset === superset
             && assignment.slot_number === slotNumber
-            && assignment.stance_id === stanceA,
+            && assignment.trick_id,
           );
-          const second = slots.find((assignment) =>
-            assignment.superset === superset
-            && assignment.slot_number === slotNumber
-            && assignment.stance_id === stanceB,
-          );
-          if (!first?.trick_id && !second?.trick_id) return null;
-          const trickAssignments = [first, second].filter(
-            (assignment): assignment is SkateCycleSessionTrick => Boolean(assignment?.trick_id),
-          );
+          if (trickAssignments.length === 0) return null;
           return (
             <div className="skate-schedule-trick-slot" key={`${superset}-${slotNumber}`}>
               <p>Trick {slotNumber}</p>
@@ -341,11 +329,11 @@ function CycleSchedule({
             <div className="skate-schedule-supersets">
               <section>
                 <h4>Superset A</h4>
-                {[1, 2, 3].map((slot) => renderTrick("A", slot, "Regular", "Switch"))}
+                {[1, 2, 3].map((slot) => renderTrick("A", slot))}
               </section>
               <section>
                 <h4>Superset B</h4>
-                {[1, 2, 3].map((slot) => renderTrick("B", slot, "Nollie", "Fakie"))}
+                {[1, 2, 3].map((slot) => renderTrick("B", slot))}
               </section>
             </div>
           </details>
@@ -469,17 +457,9 @@ function SessionLogger({
     }
   }
 
-  function renderSetRow(
-    stanceA: StanceId,
-    stanceB: StanceId,
-    slotNumber: number,
-    setIndex: number,
-  ) {
-    const first = assignments.find((assignment) =>
-      assignment.slot_number === slotNumber && assignment.stance_id === stanceA,
-    );
-    const second = assignments.find((assignment) =>
-      assignment.slot_number === slotNumber && assignment.stance_id === stanceB,
+  function renderSetRow(superset: "A" | "B", slotNumber: number, setIndex: number) {
+    const slotAssignments = assignments.filter((assignment) =>
+      assignment.superset === superset && assignment.slot_number === slotNumber,
     );
     const renderAttempt = (assignment: SkateCycleSessionTrick | undefined) => {
       if (!assignment?.trick_id) {
@@ -489,7 +469,7 @@ function SessionLogger({
       const attemptResult = results.find((result) => result.assignment_id === assignment.id);
       const landed = attemptResult?.sets[setIndex] ?? 0;
       return (
-        <div className="skate-attempt-cell">
+        <div className="skate-attempt-cell" key={assignment.id}>
           <div className="skate-attempt-name">
             <span>{assignment.stance_id}</span>
             <small>{assignment.progression_label_snapshot ?? "No progression stage"}</small>
@@ -518,10 +498,9 @@ function SessionLogger({
     };
 
     return (
-      <div className="skate-set-row" key={`${stanceA}-${slotNumber}-${setIndex}`}>
+      <div className="skate-set-row" key={`${superset}-${slotNumber}-${setIndex}`}>
         <span className="skate-set-number">Set {setIndex + 1}</span>
-        {renderAttempt(first)}
-        {renderAttempt(second)}
+        {slotAssignments.map(renderAttempt)}
       </div>
     );
   }
@@ -530,8 +509,6 @@ function SessionLogger({
   const assignmentsB = assignments.filter((assignment) => assignment.superset === "B");
   const renderSupersetSlots = (
     superset: "A" | "B",
-    stanceA: StanceId,
-    stanceB: StanceId,
     supersetAssignments: SkateCycleSessionTrick[],
   ) => {
     const occupiedSlots = [1, 2, 3].filter((slotNumber) =>
@@ -556,7 +533,7 @@ function SessionLogger({
             <strong>{trickNames.join(" / ")}</strong>
           </div>
           {Array.from({ length: data.settings.sets_per_trick }, (_, index) =>
-            renderSetRow(stanceA, stanceB, slotNumber, index),
+            renderSetRow(superset, slotNumber, index),
           )}
         </div>
       );
@@ -579,12 +556,12 @@ function SessionLogger({
         Log landed attempts for each set. A trick progresses when at least {benchmarkSetsRequired} of {data.settings.sets_per_trick} sets meet the benchmark.
       </p>
       <section className="skate-superset-card">
-        <div className="skate-superset-heading"><span>A</span><h3>Superset A</h3><small>Regular + Switch</small></div>
-        {renderSupersetSlots("A", "Regular", "Switch", assignmentsA)}
+        <div className="skate-superset-heading"><span>A</span><h3>Superset A</h3><small>Regular or Switch</small></div>
+        {renderSupersetSlots("A", assignmentsA)}
       </section>
       <section className="skate-superset-card">
-        <div className="skate-superset-heading"><span>B</span><h3>Superset B</h3><small>Nollie + Fakie</small></div>
-        {renderSupersetSlots("B", "Nollie", "Fakie", assignmentsB)}
+        <div className="skate-superset-heading"><span>B</span><h3>Superset B</h3><small>Nollie or Fakie</small></div>
+        {renderSupersetSlots("B", assignmentsB)}
       </section>
       <div className="skate-session-extra-fields">
         <label>
@@ -886,9 +863,7 @@ export default function SkateTrainingApp({
     setErrorMessage("");
     setNotice("");
     try {
-      const sourceCombinations = isRegeneration && draftCycle
-        ? data.cycleEligibleCombinations
-        : data.eligibility.filter((row) => row.eligible);
+      const sourceCombinations = data.eligibility.filter((row) => row.eligible);
       const generated = generateCycleSessions(makeGeneratorAssignments(data, sourceCombinations));
       if (generated.length === 0) throw new Error("There are no eligible trick and stance combinations to schedule.");
       const payload = cyclePayload(generated);
@@ -899,7 +874,9 @@ export default function SkateTrainingApp({
       }
       await refreshData(user.id);
       setSection("cycles");
-      setNotice(isRegeneration ? "Cycle arrangement regenerated. Its eligible combinations are unchanged." : "Cycle generated. Review it before confirming.");
+      setNotice(isRegeneration
+        ? "Draft cycle regenerated with your current eligible tricks, stances, and progression."
+        : "Cycle generated. Review it before confirming.");
     } catch (error) {
       setErrorMessage(messageFromError(error));
     } finally {
@@ -1206,7 +1183,7 @@ export default function SkateTrainingApp({
             <section className="skate-page-intro">
               <p className="skate-eyebrow">COMPLETE ROTATION</p>
               <h2>Build your cycle</h2>
-              <p>Every eligible trick and stance is scheduled once. The selected meta-skill stays with the entire cycle.</p>
+              <p>Each session has two supersets of three tricks, with one eligible stance assignment per trick. The selected meta-skill stays with the entire cycle.</p>
             </section>
             {activeCycle ? (
               <section className="skate-card">
@@ -1242,7 +1219,7 @@ export default function SkateTrainingApp({
                   <div><p className="skate-eyebrow">DRAFT CYCLE</p><h2>{data.metaSkills.find((skill) => skill.id === draftCycle.meta_skill_id)?.name ?? "Meta-skill"}</h2></div>
                   <span className="skate-status-chip">Draft</span>
                 </div>
-                <p className="skate-helper-text">Review all sessions. Regenerating changes only the arrangement, not the eligible combinations or progression.</p>
+                <p className="skate-helper-text">Review all sessions. Regenerate to apply your current stance eligibility and progression settings before confirming.</p>
                 <p className="skate-cycle-count">{draftCycle.eligible_combinations} eligible combinations · {data.cycleSessions.length} sessions</p>
                 <CycleSchedule data={data} sessions={scheduleSessions} assignments={assignmentsBySession} />
                 <div className="skate-action-row">
@@ -1285,7 +1262,7 @@ export default function SkateTrainingApp({
                     </select>
                     <div className="skate-cycle-explanation">
                       <strong>{eligibleCombinationCount} eligible combinations</strong>
-                      <span>Matching tricks pair where possible; otherwise, any remaining eligible trick in that stance fills the slot. A stance slot stays empty only when that stance has fewer eligible combinations.</span>
+                      <span>Every eligible trick/stance combination is scheduled once. Affinity and progression difficulty guide grouping; combinations repeat only when needed to keep every session slot occupied.</span>
                     </div>
                     <button className="skate-button skate-button-primary" type="button" disabled={busy || eligibleCombinationCount === 0} onClick={() => void generateCycle(false)}>
                       <Layers3 size={18} /> {busy ? "Generating..." : "Generate complete cycle"}

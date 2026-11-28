@@ -6,14 +6,14 @@ A mobile-first skateboarding training app for deliberate practice, alongside the
 
 The skate area is organized into **Sessions**, **Cycles**, **Tricks**, and **Settings**:
 
-- Generate a complete cycle covering every eligible trick/stance combination, review its arrangement, then confirm it. Each superset contains exactly three tricks; eligible tricks repeat only when needed to fill all three slots.
+- Generate a complete cycle covering every eligible trick/stance combination, review its arrangement, then confirm it. Each trick slot contains exactly one stance assignment; combinations repeat only when needed to keep every session slot occupied.
 - The generator prefers shared affinity tags and balances difficulty using each stance's current progression position.
 - If an unused confirmed cycle needs changes, delete it safely and generate a replacement.
 - Log landed attempts by set. Session results are saved as drafts and progression advances automatically when the benchmark is met in at least two sets.
 - Manage per-stance eligibility and progression sequences without deleting historical practice or progression data.
 - Create reusable meta-skills and level labels, and configure session defaults.
 
-The seeded catalogue contains 35 tricks in five families, including 12 side-specific Grinds and 8 side-specific Slides, four stances, 12 editable meta-skills, and user-specific eligibility records. With all 35 tricks eligible in every stance, each cycle covers 140 unique combinations in 12 sessions, with four repeated stance entries to keep every superset full. The default session settings are three sets, five attempts per set, and three landed attempts to pass a set.
+The seeded catalogue contains 35 tricks in five families, including 12 side-specific Grinds and 8 side-specific Slides, four stances, 12 editable meta-skills, and user-specific eligibility records. With all 35 tricks eligible in every stance, each cycle covers 140 unique combinations in 24 sessions, with four repeated trick/stance assignments to keep every superset full. The default session settings are three sets, five attempts per set, and three landed attempts to pass a set.
 
 ## Development
 

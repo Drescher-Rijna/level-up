@@ -590,9 +590,9 @@ begin
   end if;
 
   select greatest(
-    ceil(count(distinct eligibility.trick_id)
+    ceil(count(*)
       filter (where eligibility.stance_id in ('Regular', 'Switch')) / 3.0)::integer,
-    ceil(count(distinct eligibility.trick_id)
+    ceil(count(*)
       filter (where eligibility.stance_id in ('Nollie', 'Fakie')) / 3.0)::integer
   ), count(*)
   into expected_sessions, expected_combinations
@@ -608,11 +608,11 @@ begin
     where jsonb_typeof(session.assignments) is distinct from 'array'
        or case
          when jsonb_typeof(session.assignments) = 'array'
-           then jsonb_array_length(session.assignments) <> 12
+           then jsonb_array_length(session.assignments) <> 6
          else true
        end
   ) then
-    raise exception 'Every cycle session must define all three slots for both supersets.';
+    raise exception 'Every cycle session must define one eligible trick for each of the six superset slots.';
   end if;
 
   select count(*), count(distinct session.session_number)
@@ -687,7 +687,7 @@ begin
     raise exception 'A cycle must include every eligible trick and stance at least once.';
   end if;
 
-  if supplied_assignments <> supplied_sessions * 12
+  if supplied_assignments <> supplied_sessions * 6
      or exists (
        with supplied_assignments as (
          select
@@ -723,7 +723,6 @@ begin
            session.session_number,
            assignment.superset,
            assignment.slot_number,
-           assignment.stance_id,
            count(*) as assignment_count
          from jsonb_to_recordset(p_sessions) as session(
            session_number integer,
@@ -735,7 +734,7 @@ begin
            stance_id text,
            trick_id uuid
          )
-         group by session.session_number, assignment.superset, assignment.slot_number, assignment.stance_id
+         group by session.session_number, assignment.superset, assignment.slot_number
        ) duplicated_slots
        where assignment_count <> 1
        union all
@@ -759,9 +758,9 @@ begin
          )
          group by session.session_number, assignment.superset, assignment.slot_number
        ) invalid_slots
-       where occupied_count = 0 or distinct_tricks > 1
+       where occupied_count <> 1 or distinct_tricks <> 1
      ) then
-    raise exception 'Each superset slot must contain one trick, and all three slots must be occupied.';
+    raise exception 'Each superset slot must contain exactly one trick and one eligible stance.';
   end if;
 
   if exists (
@@ -925,6 +924,7 @@ set search_path = public
 as $$
 declare
   current_user_id uuid := auth.uid();
+  eligible_count integer;
 begin
   if current_user_id is null then raise exception 'Sign in is required.'; end if;
   if not exists (
@@ -933,11 +933,54 @@ begin
     for update
   ) then raise exception 'The cycle draft was not found.'; end if;
 
+  delete from public.skate_cycle_eligible_combinations
+  where cycle_id = p_cycle_id;
+
+  insert into public.skate_cycle_eligible_combinations (
+    cycle_id, trick_id, stance_id, progression_stage_id,
+    progression_label_snapshot, next_stage_id, next_label_snapshot
+  )
+  select
+    p_cycle_id,
+    eligibility.trick_id,
+    eligibility.stance_id,
+    current_stage.id,
+    current_label.name,
+    next_stage.id,
+    next_label.name
+  from public.skate_trick_stance_eligibility eligibility
+  left join public.skate_trick_stance_progress progress
+    on progress.user_id = current_user_id
+    and progress.trick_id = eligibility.trick_id
+    and progress.stance_id = eligibility.stance_id
+  left join public.skate_progression_stages current_stage
+    on current_stage.id = progress.current_stage_id
+    and current_stage.user_id = current_user_id
+  left join public.skate_level_labels current_label
+    on current_label.id = current_stage.label_id
+    and current_label.user_id = current_user_id
+  left join lateral (
+    select stage.id, stage.label_id
+    from public.skate_progression_stages stage
+    where stage.user_id = current_user_id
+      and stage.trick_id = eligibility.trick_id
+      and stage.stance_id = eligibility.stance_id
+      and current_stage.id is not null
+      and stage.position > current_stage.position
+    order by stage.position
+    limit 1
+  ) next_stage on true
+  left join public.skate_level_labels next_label
+    on next_label.id = next_stage.label_id
+    and next_label.user_id = current_user_id
+  where eligibility.user_id = current_user_id and eligibility.eligible;
+
+  select count(*) into eligible_count
+  from public.skate_cycle_eligible_combinations
+  where cycle_id = p_cycle_id;
+
   update public.skate_cycles
-  set eligible_combinations = (
-    select count(*) from public.skate_cycle_eligible_combinations
-    where cycle_id = p_cycle_id
-  ),
+  set eligible_combinations = eligible_count,
   created_at = now()
   where id = p_cycle_id and user_id = current_user_id;
 
