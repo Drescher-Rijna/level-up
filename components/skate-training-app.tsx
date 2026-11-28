@@ -253,29 +253,38 @@ function ProgressMeter({ value, max }: { value: number; max: number }) {
 
 function TrickSummary({
   data,
-  trickId,
-  stanceId,
-  label,
+  assignments,
 }: {
   data: SkateTrainingData;
-  trickId: string | null;
-  stanceId: StanceId;
-  label?: string | null;
+  assignments: SkateCycleSessionTrick[];
 }) {
-  const trick = getTrick(data, trickId);
-  return (
-    <div className={`skate-assignment${trick ? "" : " is-empty"}`}>
-      <span className="skate-assignment-stance">{stanceId}</span>
-      {trick ? (
-        <>
-          <strong>{trick.name}</strong>
-          <small>{label || getStageLabel(data, trick.id, stanceId)}</small>
-        </>
-      ) : (
-        <strong>No trick scheduled</strong>
-      )}
-    </div>
-  );
+  const trickIds = [...new Set(
+    assignments.flatMap((assignment) => assignment.trick_id ? [assignment.trick_id] : []),
+  )];
+  if (trickIds.length === 0) {
+    return <div className="skate-assignment is-empty">No trick scheduled</div>;
+  }
+
+  return trickIds.map((trickId) => {
+    const trick = getTrick(data, trickId);
+    const trickAssignments = assignments.filter((assignment) => assignment.trick_id === trickId);
+    return (
+      <div className="skate-assignment" key={trickId}>
+        <strong>{trick?.name ?? "Trick unavailable"}</strong>
+        <div className="skate-assignment-stances">
+          {trickAssignments.map((assignment) => (
+            <div className="skate-assignment-stance-row" key={assignment.id}>
+              <span className="skate-assignment-stance">{assignment.stance_id}</span>
+              <small>
+                {assignment.progression_label_snapshot
+                  || (trick ? getStageLabel(data, trick.id, assignment.stance_id) : "No progression stage")}
+              </small>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  });
 }
 
 function CycleSchedule({
@@ -310,15 +319,13 @@ function CycleSchedule({
             && assignment.stance_id === stanceB,
           );
           if (!first?.trick_id && !second?.trick_id) return null;
+          const trickAssignments = [first, second].filter(
+            (assignment): assignment is SkateCycleSessionTrick => Boolean(assignment?.trick_id),
+          );
           return (
             <div className="skate-schedule-trick-slot" key={`${superset}-${slotNumber}`}>
               <p>Trick {slotNumber}</p>
-              {first?.trick_id ? (
-                <TrickSummary data={data} trickId={first.trick_id} stanceId={stanceA} label={first.progression_label_snapshot} />
-              ) : null}
-              {second?.trick_id ? (
-                <TrickSummary data={data} trickId={second.trick_id} stanceId={stanceB} label={second.progression_label_snapshot} />
-              ) : null}
+              <TrickSummary data={data} assignments={trickAssignments} />
             </div>
           );
         };
@@ -485,7 +492,6 @@ function SessionLogger({
         <div className="skate-attempt-cell">
           <div className="skate-attempt-name">
             <span>{assignment.stance_id}</span>
-            <strong>{trick?.name ?? "Trick unavailable"}</strong>
             <small>{assignment.progression_label_snapshot ?? "No progression stage"}</small>
           </div>
           <div className="skate-count-control">
@@ -537,14 +543,24 @@ function SessionLogger({
       return <p className="skate-superset-trick-names">No assignments</p>;
     }
 
-    return occupiedSlots.map((slotNumber) => (
-      <div className="skate-superset-trick" key={`${superset}-${slotNumber}`}>
-        <p className="skate-superset-trick-label">Trick {slotNumber}</p>
-        {Array.from({ length: data.settings.sets_per_trick }, (_, index) =>
-          renderSetRow(stanceA, stanceB, slotNumber, index),
-        )}
-      </div>
-    ));
+    return occupiedSlots.map((slotNumber) => {
+      const trickNames = [...new Set(
+        supersetAssignments
+          .filter((assignment) => assignment.slot_number === slotNumber && assignment.trick_id)
+          .map((assignment) => getTrick(data, assignment.trick_id)?.name ?? "Trick unavailable"),
+      )];
+      return (
+        <div className="skate-superset-trick" key={`${superset}-${slotNumber}`}>
+          <div className="skate-superset-trick-title">
+            <span>Trick {slotNumber}</span>
+            <strong>{trickNames.join(" / ")}</strong>
+          </div>
+          {Array.from({ length: data.settings.sets_per_trick }, (_, index) =>
+            renderSetRow(stanceA, stanceB, slotNumber, index),
+          )}
+        </div>
+      );
+    });
   };
 
   return (

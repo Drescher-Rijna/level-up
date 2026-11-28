@@ -3562,7 +3562,13 @@ a {
   padding-top: 9px;
 }
 
-.skate-superset-trick-label,
+.skate-superset-trick-title {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.skate-superset-trick-title > span,
 .skate-schedule-trick-slot > p {
   margin: 0;
   color: var(--skate-text-muted);
@@ -3613,13 +3619,6 @@ a {
   font-size: 9px;
   font-weight: 800;
   text-transform: uppercase;
-}
-
-.skate-attempt-name strong {
-  overflow: hidden;
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .skate-attempt-name small {
@@ -3794,18 +3793,29 @@ a {
 }
 
 .skate-assignment {
-  display: grid;
+  display: flex;
   min-height: 42px;
-  grid-template-columns: 62px minmax(0, 1fr);
-  align-items: center;
-  gap: 4px 8px;
+  flex-direction: column;
+  gap: 6px;
   border-radius: 9px;
   background: #20251f;
   padding: 6px 8px;
 }
 
+.skate-assignment-stances {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.skate-assignment-stance-row {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
 .skate-assignment-stance {
-  grid-row: span 2;
   color: var(--skate-lime);
   font-size: 9px;
   font-weight: 850;
