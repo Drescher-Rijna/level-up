@@ -991,14 +991,16 @@ export default function SkateTrainingApp({
   }
 
   const completedSessions = data.cycleSessions.filter((session) => session.status === "completed").length;
-  const hasCycleSessionDraft = data.sessionDrafts.some((draft) =>
-    data.cycleSessions.some((session) => session.id === draft.cycle_session_id),
+  const hasMeaningfulCycleSessionDraft = data.sessionDrafts.some((draft) =>
+    draft.duration_minutes !== 60
+    || draft.notes.trim().length > 0
+    || draft.set_results.some((result) => result.sets.some((landed) => landed > 0)),
   );
   const canDeleteUnusedCycle = Boolean(
     activeCycle
     && completedSessions === 0
     && data.cycleSessions.every((session) => session.status === "planned")
-    && !hasCycleSessionDraft,
+    && !hasMeaningfulCycleSessionDraft,
   );
   const currentCycleMeta = data.metaSkills.find((skill) => skill.id === currentCycle?.meta_skill_id);
   const scheduleSessions = data.cycleSessions;

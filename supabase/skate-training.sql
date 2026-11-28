@@ -927,6 +927,25 @@ begin
       on cycle_session.id = draft.cycle_session_id
     where cycle_session.cycle_id = p_cycle_id
       and draft.user_id = current_user_id
+      and (
+        draft.duration_minutes <> 60
+        or btrim(draft.notes) <> ''
+        or exists (
+          select 1
+          from jsonb_array_elements(draft.set_results) as result(item)
+          cross join lateral jsonb_array_elements(
+            case
+              when jsonb_typeof(result.item -> 'sets') = 'array'
+                then result.item -> 'sets'
+              else '[]'::jsonb
+            end
+          ) as attempt(item)
+          where case
+            when attempt.item::text ~ '^[0-9]+$' then attempt.item::text::integer
+            else 0
+          end > 0
+        )
+      )
   ) or exists (
     select 1
     from public.skate_cycle_sessions cycle_session
