@@ -1,3 +1,5 @@
+import type { TrickAffinityTag } from "@/lib/trick-affinity";
+
 export type SkateFamily =
   | "Flatground"
   | "Grinds"
@@ -12,24 +14,22 @@ export type EligibleTrickStance = {
   family: SkateFamily;
   stance: SkateStance;
   sortOrder: number;
+  affinityTags: readonly TrickAffinityTag[];
+  progressionPosition: number;
 };
 
-type PairRow = {
+export type GeneratedSupersetSlot = {
   first: EligibleTrickStance | null;
   second: EligibleTrickStance | null;
 };
 
 export type GeneratedCycleSession = {
   sessionNumber: number;
-  supersetA: {
-    regular: EligibleTrickStance | null;
-    switch: EligibleTrickStance | null;
-  };
-  supersetB: {
-    nollie: EligibleTrickStance | null;
-    fakie: EligibleTrickStance | null;
-  };
+  supersetA: GeneratedSupersetSlot[];
+  supersetB: GeneratedSupersetSlot[];
 };
+
+type DifficultyScales = Map<SkateStance, { min: number; max: number }>;
 
 const STANCES: SkateStance[] = ["Regular", "Switch", "Nollie", "Fakie"];
 
@@ -46,14 +46,20 @@ function shuffle<T>(values: T[], random: () => number) {
   return shuffled;
 }
 
+function rowAssignments(row: GeneratedSupersetSlot | null) {
+  return [row?.first ?? null, row?.second ?? null].filter(
+    (assignment): assignment is EligibleTrickStance => assignment !== null,
+  );
+}
+
 function buildPairRows(
   first: EligibleTrickStance[],
   second: EligibleTrickStance[],
   random: () => number,
-): PairRow[] {
+): GeneratedSupersetSlot[] {
   const secondByTrick = new Map(second.map((assignment) => [assignment.trickId, assignment]));
   const matchedIds = new Set<string>();
-  const rows: PairRow[] = [];
+  const rows: GeneratedSupersetSlot[] = [];
 
   for (const assignment of shuffle(first, random)) {
     const mirror = secondByTrick.get(assignment.trickId);
@@ -82,26 +88,162 @@ function buildPairRows(
   return rows;
 }
 
-function rowAssignments(row: PairRow | null) {
-  return [row?.first ?? null, row?.second ?? null].filter(
-    (assignment): assignment is EligibleTrickStance => assignment !== null,
+function createDifficultyScales(assignments: EligibleTrickStance[]): DifficultyScales {
+  return new Map(STANCES.map((stance) => {
+    const scores = assignments
+      .filter((assignment) => assignment.stance === stance)
+      .map((assignment) => assignment.progressionPosition);
+    return [stance, {
+      min: Math.min(0, ...scores),
+      max: Math.max(0, ...scores),
+    }];
+  }));
+}
+
+function normalizedDifficulty(
+  assignment: EligibleTrickStance,
+  scales: DifficultyScales,
+) {
+  const scale = scales.get(assignment.stance);
+  if (!scale || scale.max === scale.min) return 0.5;
+  return (assignment.progressionPosition - scale.min) / (scale.max - scale.min);
+}
+
+function rowAffinityTags(row: GeneratedSupersetSlot) {
+  return new Set(rowAssignments(row).flatMap((assignment) => assignment.affinityTags));
+}
+
+function affinityOverlapScore(rows: GeneratedSupersetSlot[]) {
+  let score = 0;
+  const rowTags = rows.map(rowAffinityTags);
+
+  for (let first = 0; first < rowTags.length; first += 1) {
+    for (let second = first + 1; second < rowTags.length; second += 1) {
+      for (const tag of rowTags[first]) {
+        if (rowTags[second].has(tag)) score += 1;
+      }
+    }
+  }
+
+  return score;
+}
+
+function stanceDifficultySpread(
+  rows: GeneratedSupersetSlot[],
+  firstStance: SkateStance,
+  secondStance: SkateStance,
+  scales: DifficultyScales,
+) {
+  const spreadFor = (stance: SkateStance) => {
+    const values = rows
+      .map((row) => row[stance === firstStance ? "first" : "second"])
+      .filter((assignment): assignment is EligibleTrickStance => assignment !== null)
+      .map((assignment) => normalizedDifficulty(assignment, scales));
+    if (values.length < 2) return 0;
+
+    const mean = values.reduce((total, value) => total + value, 0) / values.length;
+    return values.reduce((total, value) => total + (value - mean) ** 2, 0) / values.length;
+  };
+
+  return spreadFor(firstStance) + spreadFor(secondStance);
+}
+
+function groupByAffinityAndDifficulty(
+  rows: GeneratedSupersetSlot[],
+  firstStance: SkateStance,
+  secondStance: SkateStance,
+  scales: DifficultyScales,
+  random: () => number,
+): GeneratedSupersetSlot[][] {
+  const remaining = shuffle(rows, random);
+  const groups: GeneratedSupersetSlot[][] = [];
+
+  while (remaining.length >= 3) {
+    let bestAffinity = Number.NEGATIVE_INFINITY;
+    let bestDifficultySpread = Number.POSITIVE_INFINITY;
+    let candidates: [number, number, number][] = [];
+
+    for (let first = 0; first < remaining.length - 2; first += 1) {
+      for (let second = first + 1; second < remaining.length - 1; second += 1) {
+        for (let third = second + 1; third < remaining.length; third += 1) {
+          const indexes: [number, number, number] = [first, second, third];
+          const group = indexes.map((index) => remaining[index]);
+          const affinity = affinityOverlapScore(group);
+          const difficultySpread = stanceDifficultySpread(
+            group,
+            firstStance,
+            secondStance,
+            scales,
+          );
+          const improves = affinity > bestAffinity
+            || (affinity === bestAffinity && difficultySpread < bestDifficultySpread - 1e-9);
+          const ties = affinity === bestAffinity
+            && Math.abs(difficultySpread - bestDifficultySpread) <= 1e-9;
+
+          if (improves) {
+            bestAffinity = affinity;
+            bestDifficultySpread = difficultySpread;
+            candidates = [indexes];
+          } else if (ties) {
+            candidates.push(indexes);
+          }
+        }
+      }
+    }
+
+    const selected = candidates[Math.floor(randomValue(random) * candidates.length)];
+    if (!selected) throw new Error("Could not form a trick group.");
+    groups.push(selected.map((index) => remaining[index]));
+    for (const index of [...selected].sort((a, b) => b - a)) {
+      remaining.splice(index, 1);
+    }
+  }
+
+  if (remaining.length) groups.push(remaining);
+  return groups;
+}
+
+function groupDifficultyLoad(
+  group: GeneratedSupersetSlot[],
+  scales: DifficultyScales,
+) {
+  const stanceScores = group.flatMap((row) => rowAssignments(row))
+    .map((assignment) => normalizedDifficulty(assignment, scales));
+  if (!stanceScores.length) return 0;
+  return stanceScores.reduce((total, score) => total + score, 0) / stanceScores.length;
+}
+
+function groupTrickIds(group: GeneratedSupersetSlot[]) {
+  return new Set(group.flatMap((row) => rowAssignments(row).map((assignment) => assignment.trickId)));
+}
+
+function groupsShareTrick(first: GeneratedSupersetSlot[], second: GeneratedSupersetSlot[]) {
+  const firstIds = groupTrickIds(first);
+  return second.some((row) =>
+    rowAssignments(row).some((assignment) => firstIds.has(assignment.trickId)),
   );
 }
 
-function arrangeSessionRows(
-  supersetARows: PairRow[],
-  supersetBRows: PairRow[],
+function arrangeSessionGroups(
+  supersetAGroups: GeneratedSupersetSlot[][],
+  supersetBGroups: GeneratedSupersetSlot[][],
+  scales: DifficultyScales,
   random: () => number,
 ) {
-  const remainingA = shuffle(supersetARows, random);
-  const remainingB = shuffle(supersetBRows, random);
-  const sessions: { supersetA: PairRow | null; supersetB: PairRow | null }[] = [];
-  const familyCounts = new Map<SkateFamily, number>();
+  const remainingA = shuffle(supersetAGroups, random);
+  const remainingB = shuffle(supersetBGroups, random);
+  const sessionCount = Math.max(remainingA.length, remainingB.length);
+  const targetLoad = sessionCount
+    ? (
+      remainingA.reduce((total, group) => total + groupDifficultyLoad(group, scales), 0)
+      + remainingB.reduce((total, group) => total + groupDifficultyLoad(group, scales), 0)
+    ) / sessionCount
+    : 0;
+  const sessions: { supersetA: GeneratedSupersetSlot[]; supersetB: GeneratedSupersetSlot[] }[] = [];
 
   while (remainingA.length || remainingB.length) {
     let bestCost = Number.POSITIVE_INFINITY;
     let bestPairs: { aIndex: number | null; bIndex: number | null }[] = [];
-
     const aCandidates: (number | null)[] = remainingA.length
       ? remainingA.map((_, index) => index)
       : [null];
@@ -111,21 +253,12 @@ function arrangeSessionRows(
 
     for (const aIndex of aCandidates) {
       for (const bIndex of bCandidates) {
-        const rowA = aIndex === null ? null : remainingA[aIndex];
-        const rowB = bIndex === null ? null : remainingB[bIndex];
-        const assignments = [...rowAssignments(rowA), ...rowAssignments(rowB)];
-        const sameTrickPenalty = rowAssignments(rowA).some((assignment) =>
-          rowAssignments(rowB).some((other) => other.trickId === assignment.trickId),
-        ) ? 10000 : 0;
-        const duplicatedFamilyPenalty = assignments.length > 1
-          ? assignments.length - new Set(assignments.map((assignment) => assignment.family)).size
-          : 0;
-        const cost = sameTrickPenalty
-          + duplicatedFamilyPenalty * 10
-          + assignments.reduce(
-            (total, assignment) => total + (familyCounts.get(assignment.family) ?? 0),
-            0,
-          );
+        const groupA = aIndex === null ? [] : remainingA[aIndex];
+        const groupB = bIndex === null ? [] : remainingB[bIndex];
+        const load = groupDifficultyLoad(groupA, scales) + groupDifficultyLoad(groupB, scales);
+        const repeatedTrickPenalty = groupsShareTrick(groupA, groupB) ? 100 : 0;
+        const cost = Math.abs(load - targetLoad) + repeatedTrickPenalty;
+
         if (cost < bestCost) {
           bestCost = cost;
           bestPairs = [{ aIndex, bIndex }];
@@ -135,15 +268,11 @@ function arrangeSessionRows(
       }
     }
 
-    const choiceIndex = Math.floor(randomValue(random) * bestPairs.length);
-    const choice = bestPairs[choiceIndex];
-    const rowA = choice.aIndex === null ? null : remainingA.splice(choice.aIndex, 1)[0];
-    const rowB = choice.bIndex === null ? null : remainingB.splice(choice.bIndex, 1)[0];
-    sessions.push({ supersetA: rowA, supersetB: rowB });
-
-    for (const assignment of [...rowAssignments(rowA), ...rowAssignments(rowB)]) {
-      familyCounts.set(assignment.family, (familyCounts.get(assignment.family) ?? 0) + 1);
-    }
+    const choice = bestPairs[Math.floor(randomValue(random) * bestPairs.length)];
+    if (!choice) throw new Error("Could not arrange the cycle sessions.");
+    const groupA = choice.aIndex === null ? [] : remainingA.splice(choice.aIndex, 1)[0];
+    const groupB = choice.bIndex === null ? [] : remainingB.splice(choice.bIndex, 1)[0];
+    sessions.push({ supersetA: groupA, supersetB: groupB });
   }
 
   return sessions;
@@ -167,6 +296,7 @@ export function generateCycleSessions(
     assignmentsByStance.get(assignment.stance)?.push(assignment);
   }
 
+  const scales = createDifficultyScales(eligibleAssignments);
   const supersetARows = buildPairRows(
     assignmentsByStance.get("Regular") ?? [],
     assignmentsByStance.get("Switch") ?? [],
@@ -177,21 +307,30 @@ export function generateCycleSessions(
     assignmentsByStance.get("Fakie") ?? [],
     random,
   );
-  const arrangedSessions = arrangeSessionRows(supersetARows, supersetBRows, random);
+  const supersetAGroups = groupByAffinityAndDifficulty(
+    supersetARows,
+    "Regular",
+    "Switch",
+    scales,
+    random,
+  );
+  const supersetBGroups = groupByAffinityAndDifficulty(
+    supersetBRows,
+    "Nollie",
+    "Fakie",
+    scales,
+    random,
+  );
+  const arrangedSessions = arrangeSessionGroups(
+    supersetAGroups,
+    supersetBGroups,
+    scales,
+    random,
+  );
 
-  return arrangedSessions.map((session, index) => {
-    const supersetA = session.supersetA;
-    const supersetB = session.supersetB;
-    return {
-      sessionNumber: index + 1,
-      supersetA: {
-        regular: supersetA?.first ?? null,
-        switch: supersetA?.second ?? null,
-      },
-      supersetB: {
-        nollie: supersetB?.first ?? null,
-        fakie: supersetB?.second ?? null,
-      },
-    };
-  });
+  return arrangedSessions.map((session, index) => ({
+    sessionNumber: index + 1,
+    supersetA: session.supersetA,
+    supersetB: session.supersetB,
+  }));
 }

@@ -6,13 +6,14 @@ A mobile-first skateboarding training app for deliberate practice, alongside the
 
 The skate area is organized into **Sessions**, **Cycles**, **Tricks**, and **Settings**:
 
-- Generate a complete cycle from every eligible trick/stance combination, review its arrangement, then confirm it.
+- Generate a complete cycle from every eligible trick/stance combination, grouped into temporary triples by shared mechanics, review its arrangement, then confirm it. Partial final groups are allowed, and no trick/stance combination repeats.
+- Supersets A and B each contain up to three trick slots. The generator prefers shared affinity tags and balances difficulty using each stance's current progression position.
 - If an unused confirmed cycle needs changes, delete it safely and generate a replacement.
 - Log landed attempts by set. Session results are saved as drafts and progression advances automatically when the benchmark is met in at least two sets.
 - Manage per-stance eligibility and progression sequences without deleting historical practice or progression data.
 - Create reusable meta-skills and level labels, and configure session defaults.
 
-The seeded catalogue contains 35 tricks in five families, including 12 side-specific Grinds and 8 side-specific Slides, four stances, 12 editable meta-skills, and user-specific eligibility records. The default session settings are three sets, five attempts per set, and three landed attempts to pass a set.
+The seeded catalogue contains 35 tricks in five families, including 12 side-specific Grinds and 8 side-specific Slides, four stances, 12 editable meta-skills, and user-specific eligibility records. With all 35 tricks eligible in every stance, each cycle covers 140 combinations in 12 sessions (up to 12 combinations per session). The default session settings are three sets, five attempts per set, and three landed attempts to pass a set.
 
 ## Development
 

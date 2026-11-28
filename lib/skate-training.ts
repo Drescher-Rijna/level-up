@@ -84,6 +84,7 @@ export type SkateCycleSessionTrick = {
   id: string;
   cycle_session_id: string;
   superset: "A" | "B";
+  slot_number: number;
   stance_id: SkateStance["id"];
   trick_id: string | null;
   progression_stage_id: string | null;
@@ -264,8 +265,10 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
   const [assignmentsResult, draftsResult, setResultsResult] = await Promise.all([
     sessionIds.length
       ? client.from("skate_cycle_session_tricks")
-        .select("id, cycle_session_id, superset, stance_id, trick_id, progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot")
+        .select("id, cycle_session_id, superset, slot_number, stance_id, trick_id, progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot")
         .in("cycle_session_id", sessionIds)
+        .order("slot_number")
+        .order("stance_id")
       : Promise.resolve({ data: [] as SkateCycleSessionTrick[], error: null }),
     sessionIds.length
       ? client.from("skate_cycle_session_drafts")

@@ -24,6 +24,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   generateCycleSessions,
 } from "@/lib/cycle-generator";
+import { getTrickAffinityTags } from "@/lib/trick-affinity";
 import type {
   GeneratedCycleSession,
   SkateFamily as CycleFamily,
@@ -73,10 +74,12 @@ type StanceId = SkateStance["id"];
 type StageDrafts = Record<StanceId, string[]>;
 type CycleRpcSession = {
   session_number: number;
-  regular_trick_id: string | null;
-  switch_trick_id: string | null;
-  nollie_trick_id: string | null;
-  fakie_trick_id: string | null;
+  assignments: {
+    superset: "A" | "B";
+    slot_number: number;
+    stance_id: StanceId;
+    trick_id: string | null;
+  }[];
 };
 type LocalSessionDraft = {
   cycleSessionId: string;
@@ -163,13 +166,20 @@ function normalizeSessionResults(
 }
 
 function cyclePayload(sessions: GeneratedCycleSession[]): CycleRpcSession[] {
-  return sessions.map((session) => ({
-    session_number: session.sessionNumber,
-    regular_trick_id: session.supersetA.regular?.trickId ?? null,
-    switch_trick_id: session.supersetA.switch?.trickId ?? null,
-    nollie_trick_id: session.supersetB.nollie?.trickId ?? null,
-    fakie_trick_id: session.supersetB.fakie?.trickId ?? null,
-  }));
+  return sessions.map((session) => {
+    const assignments: CycleRpcSession["assignments"] = [];
+    for (let slot = 0; slot < 3; slot += 1) {
+      const supersetA = session.supersetA[slot];
+      const supersetB = session.supersetB[slot];
+      assignments.push(
+        { superset: "A", slot_number: slot + 1, stance_id: "Regular", trick_id: supersetA?.first?.trickId ?? null },
+        { superset: "A", slot_number: slot + 1, stance_id: "Switch", trick_id: supersetA?.second?.trickId ?? null },
+        { superset: "B", slot_number: slot + 1, stance_id: "Nollie", trick_id: supersetB?.first?.trickId ?? null },
+        { superset: "B", slot_number: slot + 1, stance_id: "Fakie", trick_id: supersetB?.second?.trickId ?? null },
+      );
+    }
+    return { session_number: session.sessionNumber, assignments };
+  });
 }
 
 function makeGeneratorAssignments(
@@ -182,11 +192,17 @@ function makeGeneratorAssignments(
     if (!trick || !family || !CYCLE_FAMILIES.includes(family.name as CycleFamily)) {
       throw new Error("A cycle trick or family is missing from the catalog. Reload the page and try again.");
     }
+    const progress = data.progress.find(
+      (row) => row.trick_id === trick.id && row.stance_id === combination.stance_id,
+    );
+    const stage = data.stages.find((row) => row.id === progress?.current_stage_id);
     return {
       trickId: trick.id,
       family: family.name as CycleFamily,
       stance: combination.stance_id as CycleStance,
       sortOrder: trick.sort_order,
+      affinityTags: getTrickAffinityTags(trick.family_id, trick.name),
+      progressionPosition: stage?.position ?? 0,
     };
   });
 }
@@ -277,7 +293,31 @@ function CycleSchedule({
     <div className={`skate-schedule${compact ? " is-compact" : ""}`}>
       {sessions.map((session) => {
         const slots = assignments.filter((assignment) => assignment.cycle_session_id === session.id);
-        const getSlot = (stance: StanceId) => slots.find((assignment) => assignment.stance_id === stance);
+        const renderPair = (
+          superset: "A" | "B",
+          slotNumber: number,
+          stanceA: StanceId,
+          stanceB: StanceId,
+        ) => {
+          const first = slots.find((assignment) =>
+            assignment.superset === superset
+            && assignment.slot_number === slotNumber
+            && assignment.stance_id === stanceA,
+          );
+          const second = slots.find((assignment) =>
+            assignment.superset === superset
+            && assignment.slot_number === slotNumber
+            && assignment.stance_id === stanceB,
+          );
+          if (!first?.trick_id && !second?.trick_id) return null;
+          return (
+            <div className="skate-schedule-trick-group" key={`${superset}-${slotNumber}`}>
+              <p>Trick group {slotNumber}</p>
+              <TrickSummary data={data} trickId={first?.trick_id ?? null} stanceId={stanceA} label={first?.progression_label_snapshot} />
+              <TrickSummary data={data} trickId={second?.trick_id ?? null} stanceId={stanceB} label={second?.progression_label_snapshot} />
+            </div>
+          );
+        };
         return (
           <details className="skate-schedule-session" key={session.id}>
             <summary>
@@ -290,13 +330,11 @@ function CycleSchedule({
             <div className="skate-schedule-supersets">
               <section>
                 <h4>Superset A</h4>
-                <TrickSummary data={data} trickId={getSlot("Regular")?.trick_id ?? null} stanceId="Regular" label={getSlot("Regular")?.progression_label_snapshot} />
-                <TrickSummary data={data} trickId={getSlot("Switch")?.trick_id ?? null} stanceId="Switch" label={getSlot("Switch")?.progression_label_snapshot} />
+                {[1, 2, 3].map((slot) => renderPair("A", slot, "Regular", "Switch"))}
               </section>
               <section>
                 <h4>Superset B</h4>
-                <TrickSummary data={data} trickId={getSlot("Nollie")?.trick_id ?? null} stanceId="Nollie" label={getSlot("Nollie")?.progression_label_snapshot} />
-                <TrickSummary data={data} trickId={getSlot("Fakie")?.trick_id ?? null} stanceId="Fakie" label={getSlot("Fakie")?.progression_label_snapshot} />
+                {[1, 2, 3].map((slot) => renderPair("B", slot, "Nollie", "Fakie"))}
               </section>
             </div>
           </details>
@@ -420,9 +458,18 @@ function SessionLogger({
     }
   }
 
-  function renderSetRow(stanceA: StanceId, stanceB: StanceId, setIndex: number) {
-    const first = assignments.find((assignment) => assignment.stance_id === stanceA);
-    const second = assignments.find((assignment) => assignment.stance_id === stanceB);
+  function renderSetRow(
+    stanceA: StanceId,
+    stanceB: StanceId,
+    slotNumber: number,
+    setIndex: number,
+  ) {
+    const first = assignments.find((assignment) =>
+      assignment.slot_number === slotNumber && assignment.stance_id === stanceA,
+    );
+    const second = assignments.find((assignment) =>
+      assignment.slot_number === slotNumber && assignment.stance_id === stanceB,
+    );
     const renderAttempt = (assignment: SkateCycleSessionTrick | undefined) => {
       if (!assignment?.trick_id) {
         return (
@@ -465,7 +512,7 @@ function SessionLogger({
     };
 
     return (
-      <div className="skate-set-row" key={`${stanceA}-${setIndex}`}>
+      <div className="skate-set-row" key={`${stanceA}-${slotNumber}-${setIndex}`}>
         <span className="skate-set-number">Set {setIndex + 1}</span>
         {renderAttempt(first)}
         {renderAttempt(second)}
@@ -475,6 +522,30 @@ function SessionLogger({
 
   const assignmentsA = assignments.filter((assignment) => assignment.superset === "A");
   const assignmentsB = assignments.filter((assignment) => assignment.superset === "B");
+  const renderSupersetSlots = (
+    superset: "A" | "B",
+    stanceA: StanceId,
+    stanceB: StanceId,
+    supersetAssignments: SkateCycleSessionTrick[],
+  ) => {
+    const occupiedSlots = [1, 2, 3].filter((slotNumber) =>
+      supersetAssignments.some((assignment) =>
+        assignment.slot_number === slotNumber && assignment.trick_id !== null,
+      ),
+    );
+    if (occupiedSlots.length === 0) {
+      return <p className="skate-superset-trick-names">No assignments</p>;
+    }
+
+    return occupiedSlots.map((slotNumber) => (
+      <div className="skate-triple-slot" key={`${superset}-${slotNumber}`}>
+        <p className="skate-triple-slot-label">Trick group {slotNumber}</p>
+        {Array.from({ length: data.settings.sets_per_trick }, (_, index) =>
+          renderSetRow(stanceA, stanceB, slotNumber, index),
+        )}
+      </div>
+    ));
+  };
 
   return (
     <section className="skate-card skate-session-logger">
@@ -493,17 +564,11 @@ function SessionLogger({
       </p>
       <section className="skate-superset-card">
         <div className="skate-superset-heading"><span>A</span><h3>Superset A</h3><small>Regular + Switch</small></div>
-        {Array.from({ length: data.settings.sets_per_trick }, (_, index) => renderSetRow("Regular", "Switch", index))}
-        <div className="skate-superset-trick-names" aria-hidden="true">
-          {assignmentsA.length === 0 ? "No assignments" : ""}
-        </div>
+        {renderSupersetSlots("A", "Regular", "Switch", assignmentsA)}
       </section>
       <section className="skate-superset-card">
         <div className="skate-superset-heading"><span>B</span><h3>Superset B</h3><small>Nollie + Fakie</small></div>
-        {Array.from({ length: data.settings.sets_per_trick }, (_, index) => renderSetRow("Nollie", "Fakie", index))}
-        <div className="skate-superset-trick-names" aria-hidden="true">
-          {assignmentsB.length === 0 ? "No assignments" : ""}
-        </div>
+        {renderSupersetSlots("B", "Nollie", "Fakie", assignmentsB)}
       </section>
       <div className="skate-session-extra-fields">
         <label>

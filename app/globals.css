@@ -3554,8 +3554,22 @@ a {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 7px;
-  border-top: 1px solid #282e27;
   padding: 9px 0;
+}
+
+.skate-triple-slot + .skate-triple-slot {
+  border-top: 1px solid #282e27;
+  padding-top: 9px;
+}
+
+.skate-triple-slot-label,
+.skate-schedule-trick-group > p {
+  margin: 0;
+  color: var(--skate-text-muted);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .skate-set-number {
@@ -3760,6 +3774,16 @@ a {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.skate-schedule-trick-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skate-schedule-trick-group + .skate-schedule-trick-group {
+  margin-top: 5px;
 }
 
 .skate-schedule-supersets h4 {

@@ -137,18 +137,29 @@ create table if not exists public.skate_cycle_session_tricks (
   id uuid primary key default gen_random_uuid(),
   cycle_session_id uuid not null references public.skate_cycle_sessions(id) on delete cascade,
   superset text not null check (superset in ('A', 'B')),
+  slot_number integer not null default 1 check (slot_number between 1 and 3),
   stance_id text not null references public.skate_stances(id) on delete restrict,
   trick_id uuid references public.skate_tricks(id) on delete restrict,
   progression_stage_id uuid references public.skate_progression_stages(id) on delete set null,
   progression_label_snapshot text,
   next_stage_id uuid references public.skate_progression_stages(id) on delete set null,
   next_label_snapshot text,
-  unique (cycle_session_id, stance_id),
   check (
     (trick_id is null and progression_stage_id is null and next_stage_id is null)
     or trick_id is not null
   )
 );
+
+alter table public.skate_cycle_session_tricks
+  add column if not exists slot_number integer not null default 1
+  check (slot_number between 1 and 3);
+alter table public.skate_cycle_session_tricks
+  drop constraint if exists skate_cycle_session_tricks_cycle_session_id_stance_id_key;
+alter table public.skate_cycle_session_tricks
+  drop constraint if exists skate_cycle_session_tricks_session_superset_slot_stance_key;
+alter table public.skate_cycle_session_tricks
+  add constraint skate_cycle_session_tricks_session_superset_slot_stance_key
+  unique (cycle_session_id, superset, slot_number, stance_id);
 
 create table if not exists public.skate_practice_sessions (
   id uuid primary key default gen_random_uuid(),
@@ -571,33 +582,48 @@ declare
   supplied_sessions integer;
   supplied_combinations integer;
   distinct_combinations integer;
+  distinct_sessions integer;
+  supplied_assignments integer;
 begin
   if jsonb_typeof(p_sessions) is distinct from 'array' then
     raise exception 'Cycle sessions must be an array.';
   end if;
 
-  select greatest(
+  select ceil(greatest(
     count(*) filter (where eligibility.stance_id = 'Regular'),
     count(*) filter (where eligibility.stance_id = 'Switch'),
     count(*) filter (where eligibility.stance_id = 'Nollie'),
     count(*) filter (where eligibility.stance_id = 'Fakie')
-  ), count(*)
+  ) / 3.0)::integer, count(*)
   into expected_sessions, expected_combinations
   from public.skate_cycle_eligible_combinations eligibility
   where eligibility.cycle_id = p_cycle_id;
 
+  if exists (
+    select 1
+    from jsonb_to_recordset(p_sessions) as session(
+      session_number integer,
+      assignments jsonb
+    )
+    where jsonb_typeof(session.assignments) is distinct from 'array'
+       or case
+         when jsonb_typeof(session.assignments) = 'array'
+           then jsonb_array_length(session.assignments) <> 12
+         else true
+       end
+  ) then
+    raise exception 'Every cycle session must define all three slots for both supersets.';
+  end if;
+
   select count(*), count(distinct session.session_number)
-  into supplied_sessions, distinct_combinations
+  into supplied_sessions, distinct_sessions
   from jsonb_to_recordset(p_sessions) as session(
     session_number integer,
-    regular_trick_id uuid,
-    switch_trick_id uuid,
-    nollie_trick_id uuid,
-    fakie_trick_id uuid
+    assignments jsonb
   );
   if expected_sessions = 0 or supplied_sessions <> expected_sessions
-     or supplied_sessions <> distinct_combinations then
-    raise exception 'Generate one session for every eligible stance slot.';
+     or supplied_sessions <> distinct_sessions then
+    raise exception 'Generate one session for every group of up to three eligible stance slots.';
   end if;
 
   if exists (
@@ -606,10 +632,7 @@ begin
       select session.session_number
       from jsonb_to_recordset(p_sessions) as session(
         session_number integer,
-        regular_trick_id uuid,
-        switch_trick_id uuid,
-        nollie_trick_id uuid,
-        fakie_trick_id uuid
+        assignments jsonb
       )
     ) supplied
     where supplied.session_number is null
@@ -625,56 +648,112 @@ begin
   end if;
 
   with supplied_assignments as (
-    select session.regular_trick_id as trick_id, 'Regular'::text as stance_id
+    select
+      session.session_number,
+      assignment.superset,
+      assignment.slot_number,
+      assignment.stance_id,
+      assignment.trick_id
     from jsonb_to_recordset(p_sessions) as session(
-      regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
+      session_number integer,
+      assignments jsonb
     )
-    union all
-    select session.switch_trick_id, 'Switch'::text
-    from jsonb_to_recordset(p_sessions) as session(
-      regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
-    )
-    union all
-    select session.nollie_trick_id, 'Nollie'::text
-    from jsonb_to_recordset(p_sessions) as session(
-      regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
-    )
-    union all
-    select session.fakie_trick_id, 'Fakie'::text
-    from jsonb_to_recordset(p_sessions) as session(
-      regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
+    cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+      superset text,
+      slot_number integer,
+      stance_id text,
+      trick_id uuid
     )
   )
   select count(*) filter (where trick_id is not null),
          count(distinct (trick_id, stance_id)) filter (where trick_id is not null)
   into supplied_combinations, distinct_combinations
   from supplied_assignments;
+  select count(*)
+  into supplied_assignments
+  from jsonb_to_recordset(p_sessions) as session(
+    session_number integer,
+    assignments jsonb
+  )
+  cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+    superset text,
+    slot_number integer,
+    stance_id text,
+    trick_id uuid
+  );
 
   if supplied_combinations <> expected_combinations
      or distinct_combinations <> expected_combinations then
     raise exception 'A cycle must include every eligible trick and stance exactly once.';
   end if;
 
+  if supplied_assignments <> supplied_sessions * 12
+     or exists (
+       with supplied_assignments as (
+         select
+           session.session_number,
+           assignment.superset,
+           assignment.slot_number,
+           assignment.stance_id
+         from jsonb_to_recordset(p_sessions) as session(
+           session_number integer,
+           assignments jsonb
+         )
+         cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+           superset text,
+           slot_number integer,
+           stance_id text,
+           trick_id uuid
+         )
+       )
+       select 1
+       from supplied_assignments assignment
+       where assignment.superset is null
+          or assignment.slot_number is null
+          or assignment.stance_id is null
+          or assignment.superset not in ('A', 'B')
+          or assignment.slot_number not between 1 and 3
+          or assignment.stance_id not in ('Regular', 'Switch', 'Nollie', 'Fakie')
+          or (assignment.superset = 'A' and assignment.stance_id not in ('Regular', 'Switch'))
+          or (assignment.superset = 'B' and assignment.stance_id not in ('Nollie', 'Fakie'))
+       union all
+       select 1
+       from (
+         select
+           session.session_number,
+           assignment.superset,
+           assignment.slot_number,
+           assignment.stance_id,
+           count(*) as assignment_count
+         from jsonb_to_recordset(p_sessions) as session(
+           session_number integer,
+           assignments jsonb
+         )
+         cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+           superset text,
+           slot_number integer,
+           stance_id text,
+           trick_id uuid
+         )
+         group by session.session_number, assignment.superset, assignment.slot_number, assignment.stance_id
+       ) duplicated_slots
+       where assignment_count <> 1
+     ) then
+    raise exception 'Each session must define every stance slot exactly once.';
+  end if;
+
   if exists (
     with supplied_assignments as (
-      select session.regular_trick_id as trick_id, 'Regular'::text as stance_id
+      select assignment.trick_id, assignment.stance_id
       from jsonb_to_recordset(p_sessions) as session(
-        regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
+        session_number integer,
+        assignments jsonb
       )
-      union all
-      select session.switch_trick_id, 'Switch'::text
-      from jsonb_to_recordset(p_sessions) as session(
-        regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
-      )
-      union all
-      select session.nollie_trick_id, 'Nollie'::text
-      from jsonb_to_recordset(p_sessions) as session(
-        regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
-      )
-      union all
-      select session.fakie_trick_id, 'Fakie'::text
-      from jsonb_to_recordset(p_sessions) as session(
-        regular_trick_id uuid, switch_trick_id uuid, nollie_trick_id uuid, fakie_trick_id uuid
+      cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+        superset text,
+        slot_number integer,
+        stance_id text,
+        trick_id uuid
       )
     )
     select 1
@@ -694,20 +773,18 @@ begin
   select p_cycle_id, session.session_number
   from jsonb_to_recordset(p_sessions) as session(
     session_number integer,
-    regular_trick_id uuid,
-    switch_trick_id uuid,
-    nollie_trick_id uuid,
-    fakie_trick_id uuid
+    assignments jsonb
   )
   order by session.session_number;
 
   insert into public.skate_cycle_session_tricks (
-    cycle_session_id, superset, stance_id, trick_id, progression_stage_id,
+    cycle_session_id, superset, slot_number, stance_id, trick_id, progression_stage_id,
     progression_label_snapshot, next_stage_id, next_label_snapshot
   )
   select
     cycle_session.id,
     assignment.superset,
+    assignment.slot_number,
     assignment.stance_id,
     assignment.trick_id,
     progression_snapshot.progression_stage_id,
@@ -716,20 +793,17 @@ begin
     progression_snapshot.next_label_snapshot
   from jsonb_to_recordset(p_sessions) as session(
     session_number integer,
-    regular_trick_id uuid,
-    switch_trick_id uuid,
-    nollie_trick_id uuid,
-    fakie_trick_id uuid
+    assignments jsonb
   )
   join public.skate_cycle_sessions cycle_session
     on cycle_session.cycle_id = p_cycle_id
     and cycle_session.session_number = session.session_number
-  cross join lateral (values
-    ('A'::text, 'Regular'::text, session.regular_trick_id),
-    ('A'::text, 'Switch'::text, session.switch_trick_id),
-    ('B'::text, 'Nollie'::text, session.nollie_trick_id),
-    ('B'::text, 'Fakie'::text, session.fakie_trick_id)
-  ) as assignment(superset, stance_id, trick_id)
+  cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+    superset text,
+    slot_number integer,
+    stance_id text,
+    trick_id uuid
+  )
   left join public.skate_cycle_eligible_combinations progression_snapshot
     on progression_snapshot.cycle_id = p_cycle_id
     and progression_snapshot.trick_id = assignment.trick_id
