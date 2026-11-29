@@ -37,6 +37,8 @@ Apply [`supabase/schema.sql`](./supabase/schema.sql) for the workout and recover
 
 Each focus block repeats three focus trick/stance combinations alongside three rotating support combinations. Focus work uses three sets of five attempts and advances one level after two sets reach three landed attempts; support work uses two sets of five and only unlocks an unacquired combination after three total landed attempts. A block completes on progression stage, not session count.
 
+Then apply [`supabase/skate-rotation.sql`](./supabase/skate-rotation.sql) for the rolling rotation: an ordered list of focus tricks (each with 1–3 trick/stance variants, e.g. BS and FS 50-50) worked through six per structured session in two supersets grouped for family variety, plus one fundamental per session taken in order from the meta-skill list. Both rotations remember their position and only advance when a structured session is completed, so free sessions never move them. Pressing "Start rolling rotation" seeds the default 18 focus tricks, deletes draft cycles and never-logged blocks, and closes a block with logged sessions so its history is kept. Progression, practice sessions, set results and history are never modified by the migration.
+
 The older [`supabase/skate-progression.sql`](./supabase/skate-progression.sql) tables are retained for existing records, but the current skate interface uses the new skate-training schema.
 
 ## Validation

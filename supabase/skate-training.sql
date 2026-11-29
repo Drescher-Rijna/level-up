@@ -216,9 +216,12 @@ alter table public.skate_cycle_session_tricks
   drop constraint if exists skate_cycle_session_tricks_cycle_session_id_stance_id_key;
 alter table public.skate_cycle_session_tricks
   drop constraint if exists skate_cycle_session_tricks_session_superset_slot_stance_key;
+-- Includes trick_id so both sides of a rotation focus trick (skate-rotation.sql) can share a slot.
 alter table public.skate_cycle_session_tricks
-  add constraint skate_cycle_session_tricks_session_superset_slot_stance_key
-  unique (cycle_session_id, superset, slot_number, stance_id);
+  drop constraint if exists skate_cycle_session_tricks_session_slot_combination_key;
+alter table public.skate_cycle_session_tricks
+  add constraint skate_cycle_session_tricks_session_slot_combination_key
+  unique (cycle_session_id, superset, slot_number, stance_id, trick_id);
 
 create table if not exists public.skate_practice_sessions (
   id uuid primary key default gen_random_uuid(),

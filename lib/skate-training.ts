@@ -65,7 +65,8 @@ export type SkateTrainingSettings = {
 
 export type SkateCycle = {
   id: string;
-  meta_skill_id: string;
+  meta_skill_id: string | null;
+  mode: "block" | "rotation";
   status: "draft" | "active" | "completed";
   target_stage: SkateProgressionTier | null;
   sessions_per_week: 2 | 3;
@@ -85,6 +86,8 @@ export type SkateCycleSession = {
   session_number: number;
   status: "planned" | "completed";
   completed_at: string | null;
+  fundamental_id: string | null;
+  fundamental_name_snapshot: string | null;
 };
 
 export type SkateCycleSessionTrick = {
@@ -99,6 +102,36 @@ export type SkateCycleSessionTrick = {
   progression_label_snapshot: string | null;
   next_stage_id: string | null;
   next_label_snapshot: string | null;
+  focus_trick_id: string | null;
+  /** Rotation sessions only: which of the three sets this trick/stance owns. */
+  set_numbers: number[] | null;
+};
+
+export type SkateFocusTrickVariant = {
+  trick_id: string;
+  stance_id: SkateStance["id"];
+  sort_order: number;
+};
+
+export type SkateFocusTrick = {
+  id: string;
+  name: string;
+  position: number;
+  times_practiced: number;
+  variants: SkateFocusTrickVariant[];
+};
+
+export type SkateRotationState = {
+  last_focus_position: number | null;
+  last_focus_id: string | null;
+  last_fundamental_sort_order: number | null;
+  last_fundamental_id: string | null;
+};
+
+export type SkateRotationArrangementItem = {
+  focus_trick_id: string;
+  superset: "A" | "B";
+  slot_number: number;
 };
 
 export type SkatePracticeSession = {
@@ -159,6 +192,8 @@ export type SkateTrainingData = {
   practices: SkatePracticeSession[];
   setResults: SkateSetResult[];
   progressionHistory: SkateProgressionHistory[];
+  focusTricks: SkateFocusTrick[];
+  rotationState: SkateRotationState | null;
 };
 
 function getClient() {
@@ -186,6 +221,7 @@ function requireSuccess(result: { error: { message: string } | null }, operation
 }
 
 const SUPABASE_PAGE_SIZE = 1000;
+const ROTATION_SESSIONS_LOADED = 30;
 
 async function loadAllPages<T>(
   resource: string,
@@ -221,6 +257,8 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
     cycleResult,
     practicesResult,
     progressionHistory,
+    focusTricksResult,
+    rotationStateResult,
   ] = await Promise.all([
     client.from("skate_trick_families").select("id, name, sort_order").order("sort_order"),
     client.from("skate_tricks").select("id, family_id, name, sort_order").order("sort_order"),
@@ -241,7 +279,7 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
     ),
     client.from("skate_trick_stance_progress").select("trick_id, stance_id, current_stage_id, acquired").eq("user_id", userId),
     client.from("skate_training_settings").select("sets_per_trick, attempts_per_set, benchmark_landed, sessions_per_week").eq("user_id", userId).maybeSingle(),
-    client.from("skate_cycles").select("id, meta_skill_id, status, target_stage, sessions_per_week, eligible_combinations, created_at, confirmed_at, completed_at").eq("user_id", userId).in("status", ["draft", "active"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    client.from("skate_cycles").select("id, meta_skill_id, mode, status, target_stage, sessions_per_week, eligible_combinations, created_at, confirmed_at, completed_at").eq("user_id", userId).in("status", ["draft", "active"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     client.from("skate_practice_sessions").select("id, cycle_id, cycle_session_id, duration_minutes, notes, completed_at").eq("user_id", userId).order("completed_at", { ascending: false }).limit(30),
     loadAllPages<SkateProgressionHistory>(
       "progression history",
@@ -252,22 +290,34 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
         .order("id", { ascending: false })
         .range(from, to),
     ),
+    client.from("skate_focus_tricks")
+      .select("id, name, position, times_practiced, skate_focus_trick_variants(trick_id, stance_id, sort_order)")
+      .eq("user_id", userId)
+      .order("position")
+      .order("id"),
+    client.from("skate_rotation_state")
+      .select("last_focus_position, last_focus_id, last_fundamental_sort_order, last_fundamental_id")
+      .eq("user_id", userId)
+      .maybeSingle(),
   ]);
 
   const cycle = requireData<SkateCycle | null>(cycleResult, "the current cycle");
   const practices = requireData<SkatePracticeSession[]>(practicesResult, "practice history");
+  // A rotation never ends, so only its most recent sessions are loaded.
   const cycleSessionsResult = cycle
     ? await client.from("skate_cycle_sessions")
-      .select("id, session_number, status, completed_at")
+      .select("id, session_number, status, completed_at, fundamental_id, fundamental_name_snapshot")
       .eq("cycle_id", cycle.id)
-      .order("session_number")
+      .order("session_number", { ascending: cycle.mode !== "rotation" })
+      .limit(cycle.mode === "rotation" ? ROTATION_SESSIONS_LOADED : SUPABASE_PAGE_SIZE)
     : { data: [] as SkateCycleSession[], error: null };
   const cycleEligibilityResult = cycle
     ? await client.from("skate_cycle_eligible_combinations")
       .select("trick_id, stance_id")
       .eq("cycle_id", cycle.id)
     : { data: [] as SkateCycleEligibleCombination[], error: null };
-  const cycleSessions = requireData<SkateCycleSession[]>(cycleSessionsResult, "cycle sessions");
+  const cycleSessions = requireData<SkateCycleSession[]>(cycleSessionsResult, "cycle sessions")
+    .sort((first, second) => first.session_number - second.session_number);
   const sessionIds = cycleSessions.map((session) => session.id);
   const practiceIds = practices.map((session) => session.id);
   const sessionIdsForAssignments = [...new Set([
@@ -277,7 +327,7 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
   const [assignmentsResult, draftsResult, setResultsResult] = await Promise.all([
     sessionIdsForAssignments.length
       ? client.from("skate_cycle_session_tricks")
-        .select("id, cycle_session_id, superset, slot_number, practice_role, stance_id, trick_id, progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot")
+        .select("id, cycle_session_id, superset, slot_number, practice_role, stance_id, trick_id, progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot, focus_trick_id, set_numbers")
         .in("cycle_session_id", sessionIdsForAssignments)
         .order("slot_number")
         .order("stance_id")
@@ -321,6 +371,13 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
     practices,
     setResults: requireData<SkateSetResult[]>(setResultsResult, "set results"),
     progressionHistory,
+    focusTricks: requireData<(Omit<SkateFocusTrick, "variants"> & {
+      skate_focus_trick_variants: SkateFocusTrickVariant[] | null;
+    })[]>(focusTricksResult, "focus tricks").map(({ skate_focus_trick_variants: variants, ...focusTrick }) => ({
+      ...focusTrick,
+      variants: [...(variants ?? [])].sort((first, second) => first.sort_order - second.sort_order),
+    })),
+    rotationState: requireData<SkateRotationState | null>(rotationStateResult, "rotation position"),
   };
 }
 
@@ -496,6 +553,75 @@ export async function renameSkateLevelLabel(id: string, userId: string, name: st
 export async function deleteSkateLevelLabel(id: string, userId: string) {
   const result = await getClient().from("skate_level_labels").delete().eq("id", id).eq("user_id", userId).select("id").single();
   requireSuccess(result, "Could not delete level label");
+}
+
+export async function startSkateRotation() {
+  const result = await getClient().rpc("start_skate_rotation");
+  requireSuccess(result, "Could not start the rolling rotation");
+}
+
+export async function startSkateRotationSession(arrangement: SkateRotationArrangementItem[]) {
+  const result = await getClient().rpc("start_skate_rotation_session", { p_arrangement: arrangement });
+  requireSuccess(result, "Could not start the session");
+}
+
+export async function discardSkateRotationSession(cycleSessionId: string) {
+  const result = await getClient().rpc("discard_skate_rotation_session", {
+    p_cycle_session_id: cycleSessionId,
+  });
+  requireSuccess(result, "Could not discard the session");
+}
+
+export async function saveSkateRotationDraft(
+  cycleSessionId: string,
+  results: SkateSessionDraftResult[],
+  durationMinutes: number,
+  notes: string,
+) {
+  const result = await getClient().rpc("save_skate_rotation_draft", {
+    p_cycle_session_id: cycleSessionId,
+    p_results: results,
+    p_duration_minutes: durationMinutes,
+    p_notes: notes,
+  });
+  requireSuccess(result, "Could not save session progress");
+}
+
+export async function completeSkateRotationSession(input: {
+  cycleSessionId: string;
+  durationMinutes: number;
+  notes: string;
+  results: SkateSessionDraftResult[];
+}) {
+  const { data, error } = await getClient().rpc("complete_skate_rotation_session", {
+    p_cycle_session_id: input.cycleSessionId,
+    p_duration_minutes: input.durationMinutes,
+    p_notes: input.notes,
+    p_results: input.results,
+  });
+  if (error) throw new Error(`Could not finish session: ${error.message}`);
+  return data as Awaited<ReturnType<typeof completeSkateSession>>;
+}
+
+export async function saveSkateFocusTrick(
+  name: string,
+  variants: { trick_id: string; stance_id: SkateStance["id"] }[],
+) {
+  const result = await getClient().rpc("save_skate_focus_trick", { p_name: name, p_variants: variants });
+  requireSuccess(result, "Could not add the focus trick");
+}
+
+export async function deleteSkateFocusTrick(focusTrickId: string) {
+  const result = await getClient().rpc("delete_skate_focus_trick", { p_focus_trick_id: focusTrickId });
+  requireSuccess(result, "Could not remove the focus trick");
+}
+
+export async function moveSkateFocusTrick(focusTrickId: string, direction: -1 | 1) {
+  const result = await getClient().rpc("move_skate_focus_trick", {
+    p_focus_trick_id: focusTrickId,
+    p_direction: direction,
+  });
+  requireSuccess(result, "Could not reorder the focus trick");
 }
 
 export async function saveSkateTrainingSettings(

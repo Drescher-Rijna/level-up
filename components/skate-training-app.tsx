@@ -36,24 +36,32 @@ import type {
 } from "@/lib/cycle-generator";
 import {
   appendSkateCycleSessions,
+  completeSkateRotationSession,
   completeSkateSession,
   confirmSkateCycle,
   createSkateCycleDraft,
   createSkateLevelLabel,
   createSkateMetaSkill,
   deleteSkateCycleDraft,
+  deleteSkateFocusTrick,
   deleteUnusedSkateCycle,
   deleteSkateLevelLabel,
   deleteSkateMetaSkill,
+  discardSkateRotationSession,
   loadSkateTrainingData,
+  moveSkateFocusTrick,
   regenerateSkateCycleDraft,
   renameSkateLevelLabel,
   renameSkateMetaSkill,
+  saveSkateFocusTrick,
   saveSkateProgressionStages,
+  saveSkateRotationDraft,
   saveSkateSessionDraft,
   saveSkateTrainingSettings,
   setSkateEligibility,
   setWholeTrickEligibility,
+  startSkateRotation,
+  startSkateRotationSession,
 } from "@/lib/skate-training";
 import type {
   SkateCycle,
@@ -61,8 +69,10 @@ import type {
   SkateCycleSessionDraft,
   SkateCycleSessionTrick,
   SkateEligibility,
+  SkateFocusTrick,
   SkateLevelLabel,
   SkateProgressionHistory,
+  SkateRotationArrangementItem,
   SkateSessionDraftResult,
   SkateTrainingData,
   SkateTrainingSettings,
@@ -73,6 +83,12 @@ import {
   getProgressionSupabaseClient,
   getProgressionSupabaseConfigurationError,
 } from "@/lib/progression-supabase";
+import {
+  FundamentalBanner,
+  RotationManager,
+  RotationSessionPreview,
+  StartRotationCard,
+} from "@/components/skate-rotation";
 
 type Section = "sessions" | "cycles" | "tricks" | "settings";
 type StanceId = SkateStance["id"];
@@ -169,7 +185,9 @@ function defaultSessionResults(
     .map((assignment) => ({
       assignment_id: assignment.id,
       sets: Array.from({
-        length: legacySettings?.sets_per_trick ?? PRACTICE_SETS[assignment.practice_role],
+        length: assignment.set_numbers?.length
+          ?? legacySettings?.sets_per_trick
+          ?? PRACTICE_SETS[assignment.practice_role],
       }, () => 0),
     }));
 }
@@ -449,11 +467,13 @@ function SessionLogger({
       notes: sessionDraft.notes,
     } : null);
   });
+  const isRotation = cycle.mode === "rotation";
+  const isLegacyFullCatalogue = !isRotation && cycle.target_stage === null;
   const [results, setResults] = useState(() =>
     normalizeSessionResults(
       initialDraft?.results,
       assignments,
-      cycle.target_stage === null ? data.settings : undefined,
+      isLegacyFullCatalogue ? data.settings : undefined,
     ),
   );
   const [durationMinutes, setDurationMinutes] = useState(initialDraft?.durationMinutes ?? 60);
@@ -462,15 +482,35 @@ function SessionLogger({
   const [saveState, setSaveState] = useState<"saved" | "saving">("saved");
   const [finishing, setFinishing] = useState(false);
   const metaSkillName = data.metaSkills.find((skill) => skill.id === cycle.meta_skill_id)?.name ?? "Meta-skill";
-  const attemptsPerSet = cycle.target_stage === null
+  const attemptsPerSet = isLegacyFullCatalogue
     ? data.settings.attempts_per_set
     : ATTEMPTS_PER_SET;
-  const setsPerRound = cycle.target_stage === null
+  const setsPerRound = isLegacyFullCatalogue
     ? data.settings.sets_per_trick
     : 3;
   const focusAssignments = assignments
     .filter((assignment) => assignment.practice_role === "focus" && assignment.trick_id)
-    .sort((first, second) => first.slot_number - second.slot_number);
+    .sort((first, second) => first.superset.localeCompare(second.superset) || first.slot_number - second.slot_number);
+  // Rotation: both sides of a two-sided trick share one slot, so summarise per focus trick.
+  const focusSummaryItems = isRotation
+    ? [...new Map(focusAssignments.map((assignment) => [
+      assignment.focus_trick_id ?? assignment.id,
+      assignment,
+    ])).entries()].map(([key, assignment]) => ({
+      key,
+      name: data.focusTricks.find((focusTrick) => focusTrick.id === assignment.focus_trick_id)?.name
+        ?? getTrick(data, assignment.trick_id)?.name
+        ?? "Trick unavailable",
+      detail: focusAssignments
+        .filter((candidate) => (candidate.focus_trick_id ?? candidate.id) === key)
+        .map((candidate) => `${getTrick(data, candidate.trick_id)?.name ?? "Trick"} · ${candidate.stance_id}`)
+        .join(" + "),
+    }))
+    : focusAssignments.map((assignment) => ({
+      key: assignment.id,
+      name: getTrick(data, assignment.trick_id)?.name ?? "Trick unavailable",
+      detail: assignment.stance_id,
+    }));
   const assignmentsBySuperset = (["A", "B"] as const).map((superset) =>
     assignments
       .filter((assignment) => assignment.superset === superset && assignment.trick_id)
@@ -486,14 +526,14 @@ function SessionLogger({
     if (readySessionId !== cycleSession.id || finishing || results.length === 0) return;
     const save = window.setTimeout(() => {
       setSaveState("saving");
-      void saveSkateSessionDraft(cycleSession.id, results, durationMinutes, notes)
+      void (isRotation ? saveSkateRotationDraft : saveSkateSessionDraft)(cycleSession.id, results, durationMinutes, notes)
         .then(() => setSaveState("saved")).catch((error: unknown) => {
         setSaveState("saved");
         onError(messageFromError(error));
       });
     }, 350);
     return () => window.clearTimeout(save);
-  }, [cycleSession.id, durationMinutes, finishing, notes, onError, readySessionId, results]);
+  }, [cycleSession.id, durationMinutes, finishing, isRotation, notes, onError, readySessionId, results]);
 
   const persistLocal = useCallback((nextResults: SkateSessionDraftResult[], nextDuration: number, nextNotes: string) => {
     try {
@@ -550,20 +590,22 @@ function SessionLogger({
     }
   }
 
-  const renderSetRow = (assignment: SkateCycleSessionTrick, setIndex: number) => {
+  const renderSetRow = (assignment: SkateCycleSessionTrick, setIndex: number, setNumber = setIndex + 1) => {
     const trick = getTrick(data, assignment.trick_id);
     const landed = results.find((result) => result.assignment_id === assignment.id)?.sets[setIndex] ?? 0;
     const isFocus = assignment.practice_role === "focus";
     return (
       <div className="skate-set-row" key={`${assignment.id}-${setIndex}`}>
-        <span className="skate-set-number">Set {setIndex + 1}</span>
+        <span className="skate-set-number">Set {setNumber}</span>
         <div className={`skate-attempt-cell${isFocus ? " is-focus" : ""}`}>
           <div className="skate-attempt-name">
             <div className="skate-attempt-title">
               <span>{trick?.name ?? "Trick unavailable"} · {assignment.stance_id}</span>
-              <small className={`skate-practice-role${isFocus ? " is-focus" : ""}`}>
-                {isFocus ? "Focus" : "Support"}
-              </small>
+              {isRotation ? null : (
+                <small className={`skate-practice-role${isFocus ? " is-focus" : ""}`}>
+                  {isFocus ? "Focus" : "Support"}
+                </small>
+              )}
             </div>
             <small>{getStageLabel(data, assignment.trick_id ?? "", assignment.stance_id)}</small>
           </div>
@@ -596,57 +638,69 @@ function SessionLogger({
       <div className="skate-session-heading">
         <div>
           <p className="skate-eyebrow">Session {cycleSession.session_number}</p>
-          <h2>{metaSkillName}</h2>
+          <h2>{isRotation ? "Structured session" : metaSkillName}</h2>
         </div>
         <span className="skate-save-state">
           <span className={saveState === "saving" ? "is-saving" : ""} />
           {saveState === "saving" ? "Saving" : "Saved"}
         </span>
       </div>
+      {isRotation ? <FundamentalBanner name={cycleSession.fundamental_name_snapshot} /> : null}
       <p className="skate-helper-text">
-        {cycle.target_stage === null
-          ? `Log the configured sets. Each trick advances if at least ${Math.ceil(data.settings.sets_per_trick * 2 / 3)} sets reach ${data.settings.benchmark_landed} landed attempts.`
-          : hasPairedSupersetLayout
-            ? "Each superset has one focus trick and two supporting tricks. Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5."
-            : "Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5 attempts."}
+        {isRotation
+          ? "3 sets × 5 attempts per focus trick, worked through superset by superset. Two-sided tricks alternate sides set by set. A trick/stance levels up when two of its sets reach 3 landed."
+          : isLegacyFullCatalogue
+            ? `Log the configured sets. Each trick advances if at least ${Math.ceil(data.settings.sets_per_trick * 2 / 3)} sets reach ${data.settings.benchmark_landed} landed attempts.`
+            : hasPairedSupersetLayout
+              ? "Each superset has one focus trick and two supporting tricks. Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5."
+              : "Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5 attempts."}
       </p>
       <section className="skate-focus-summary" aria-label="Focus tricks for this session">
         <div className="skate-focus-summary-heading">
           <h3>Focus for this session</h3>
-          <small>{focusAssignments.length} combinations · 3 × 5</small>
+          <small>{focusSummaryItems.length} {isRotation ? "tricks" : "combinations"} · 3 × 5</small>
         </div>
         <div className="skate-focus-summary-list">
-          {focusAssignments.map((assignment) => {
-            const trick = getTrick(data, assignment.trick_id);
-            return (
-              <div className="skate-focus-trick" key={assignment.id}>
-                <strong>{trick?.name ?? "Trick unavailable"}</strong>
-                <span>{assignment.stance_id}</span>
-              </div>
-            );
-          })}
+          {focusSummaryItems.map((item) => (
+            <div className="skate-focus-trick" key={item.key}>
+              <strong>{item.name}</strong>
+              <span>{item.detail}</span>
+            </div>
+          ))}
         </div>
       </section>
       <div className="skate-interleaved-rounds">
         {assignmentsBySuperset.map((supersetAssignments, supersetIndex) => {
           const superset = supersetIndex === 0 ? "A" : "B";
+          if (supersetAssignments.length === 0) return null;
           const focusCount = supersetAssignments.filter((assignment) => assignment.practice_role === "focus").length;
           const supportCount = supersetAssignments.filter((assignment) => assignment.practice_role === "support").length;
+          const rotationTrickCount = new Set(supersetAssignments.map((assignment) => assignment.slot_number)).size;
           return (
             <section className="skate-superset-card" key={superset}>
               <div className="skate-superset-heading">
                 <span>{superset}</span>
                 <h3>Superset {superset}</h3>
-                <small>{focusCount} focus · {supportCount} support</small>
+                <small>{isRotation
+                  ? `${rotationTrickCount} trick${rotationTrickCount === 1 ? "" : "s"}`
+                  : `${focusCount} focus · ${supportCount} support`}</small>
               </div>
               {Array.from({ length: setsPerRound }, (_, setIndex) =>
-                supersetAssignments
-                  .filter((assignment) => setIndex < (
-                    cycle.target_stage === null
-                      ? data.settings.sets_per_trick
-                      : PRACTICE_SETS[assignment.practice_role]
-                  ))
-                  .map((assignment) => renderSetRow(assignment, setIndex)),
+                isRotation
+                  ? supersetAssignments
+                    .filter((assignment) => assignment.set_numbers?.includes(setIndex + 1))
+                    .map((assignment) => renderSetRow(
+                      assignment,
+                      assignment.set_numbers!.indexOf(setIndex + 1),
+                      setIndex + 1,
+                    ))
+                  : supersetAssignments
+                    .filter((assignment) => setIndex < (
+                      isLegacyFullCatalogue
+                        ? data.settings.sets_per_trick
+                        : PRACTICE_SETS[assignment.practice_role]
+                    ))
+                    .map((assignment) => renderSetRow(assignment, setIndex)),
               )}
             </section>
           );
@@ -1032,9 +1086,12 @@ export default function SkateTrainingApp({
     setErrorMessage("");
     setNotice("");
     try {
-      const result = await completeSkateSession(input);
+      const isRotation = data?.cycle?.mode === "rotation";
+      const result = isRotation
+        ? await completeSkateRotationSession(input)
+        : await completeSkateSession(input);
       let refreshed = await refreshData(user.id);
-      if (!result.cycle_completed && refreshed.cycle?.status === "active"
+      if (!isRotation && !result.cycle_completed && refreshed.cycle?.status === "active"
         && refreshed.cycleSessions.every((session) => session.status === "completed")) {
         try {
           refreshed = await appendNextCycleBatch(refreshed);
@@ -1118,6 +1175,52 @@ export default function SkateTrainingApp({
       ...pendingLabels,
       [stance]: { ...pendingLabels[stance], [tier]: "" },
     });
+  }
+
+  async function startRotation() {
+    await runMutation(() => startSkateRotation(), "Rolling rotation started. Your first structured session is ready.");
+    setSection("sessions");
+  }
+
+  async function startRotationSession(arrangement: SkateRotationArrangementItem[]) {
+    await runMutation(() => startSkateRotationSession(arrangement), "Session started. Good luck!");
+  }
+
+  async function discardRotationSession(cycleSessionId: string) {
+    if (!user || !window.confirm("Discard this unfinished session? Logged attempts in it are lost; the rotation does not move.")) return;
+    await runMutation(() => discardSkateRotationSession(cycleSessionId), "Session discarded.");
+    try {
+      window.localStorage.removeItem(getLocalDraftKey(user.id, cycleSessionId));
+    } catch {
+      // Local backup only; nothing to do if storage is unavailable.
+    }
+  }
+
+  async function addFocusTrick(name: string, variants: { trick_id: string; stance_id: StanceId }[]) {
+    if (!user) return false;
+    setBusy(true);
+    setErrorMessage("");
+    setNotice("");
+    try {
+      await saveSkateFocusTrick(name, variants);
+      await refreshData(user.id);
+      setNotice(`${name} added to the end of the rotation.`);
+      return true;
+    } catch (error) {
+      setErrorMessage(messageFromError(error));
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeFocusTrick(focusTrick: SkateFocusTrick) {
+    if (!window.confirm(`Remove ${focusTrick.name} from the rotation? Its progression and history are kept.`)) return;
+    await runMutation(() => deleteSkateFocusTrick(focusTrick.id), `${focusTrick.name} removed from the rotation.`);
+  }
+
+  async function moveFocusTrick(focusTrickId: string, direction: -1 | 1) {
+    await runMutation(() => moveSkateFocusTrick(focusTrickId, direction), "Rotation order updated.");
   }
 
   async function saveMetaSkillName(id: string, name: string) {
@@ -1226,6 +1329,8 @@ export default function SkateTrainingApp({
     && !hasMeaningfulCycleSessionDraft,
   );
   const currentCycleMeta = data.metaSkills.find((skill) => skill.id === currentCycle?.meta_skill_id);
+  const rotationCycle = activeCycle?.mode === "rotation" ? activeCycle : null;
+  const sectionLabel = (id: Section, label: string) => (rotationCycle && id === "cycles" ? "Rotation" : label);
   const scheduleSessions = data.cycleSessions;
   const assignmentsBySession = data.cycleSessionTricks;
 
@@ -1235,7 +1340,7 @@ export default function SkateTrainingApp({
         <header className="skate-training-header">
           <div className="skate-brand">
             <span className="skate-brand-mark"><Activity size={21} /></span>
-            <div><p className="skate-eyebrow">DELIBERATE PRACTICE</p><h1>{SECTIONS.find((item) => item.id === section)?.label}</h1></div>
+            <div><p className="skate-eyebrow">DELIBERATE PRACTICE</p><h1>{sectionLabel(section, SECTIONS.find((item) => item.id === section)?.label ?? "")}</h1></div>
           </div>
           <button className="skate-icon-button" type="button" aria-label="Sign out" disabled={authBusy} onClick={() => void signOut()}>
             <LogOut size={18} />
@@ -1252,7 +1357,7 @@ export default function SkateTrainingApp({
               onClick={() => { setSection(id); setErrorMessage(""); setNotice(""); }}
             >
               <Icon size={18} />
-              <span>{label}</span>
+              <span>{sectionLabel(id, label)}</span>
             </button>
           ))}
         </nav>
@@ -1262,6 +1367,34 @@ export default function SkateTrainingApp({
 
         {section === "sessions" ? (
           <div className="skate-page-stack">
+            {rotationCycle ? (nextSession ? (
+              <>
+                <SessionLogger
+                  key={nextSession.id}
+                  userId={user.id}
+                  data={data}
+                  cycle={rotationCycle}
+                  cycleSession={nextSession}
+                  sessionDraft={data.sessionDrafts.find((draft) => draft.cycle_session_id === nextSession.id)}
+                  assignments={data.cycleSessionTricks.filter((assignment) => assignment.cycle_session_id === nextSession.id)}
+                  busy={busy}
+                  onComplete={completeSession}
+                  onError={setErrorMessage}
+                />
+                <button
+                  className="skate-text-button is-danger"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void discardRotationSession(nextSession.id)}
+                >
+                  <Trash2 size={16} /> Discard this session
+                </button>
+              </>
+            ) : (
+              <RotationSessionPreview data={data} busy={busy} onStart={startRotationSession} />
+            )) : (
+            <>
+            <StartRotationCard hasActiveBlock={Boolean(activeCycle)} busy={busy} onStart={startRotation} />
             <section className="skate-cycle-overview">
               <div>
                 <p className="skate-eyebrow">{activeCycle ? "ACTIVE CYCLE" : "CYCLE STATUS"}</p>
@@ -1317,6 +1450,8 @@ export default function SkateTrainingApp({
                 <button className="skate-button skate-button-primary" onClick={() => setSection("cycles")}>Open cycles</button>
               </section>
             )}
+            </>
+            )}
 
             <section className="skate-card">
               <div className="skate-section-heading"><div><p className="skate-eyebrow">TRAINING OVERVIEW</p><h2>Where you stand</h2></div></div>
@@ -1353,8 +1488,19 @@ export default function SkateTrainingApp({
           </div>
         ) : null}
 
-        {section === "cycles" ? (
+        {section === "cycles" && rotationCycle ? (
+          <RotationManager
+            data={data}
+            busy={busy}
+            onAdd={addFocusTrick}
+            onRemove={removeFocusTrick}
+            onMove={moveFocusTrick}
+          />
+        ) : null}
+
+        {section === "cycles" && !rotationCycle ? (
           <div className="skate-page-stack">
+            <StartRotationCard hasActiveBlock={Boolean(activeCycle)} busy={busy} onStart={startRotation} />
             <section className="skate-page-intro">
               <p className="skate-eyebrow">COMPLETE ROTATION</p>
               <h2>Build your cycle</h2>
@@ -1535,7 +1681,8 @@ export default function SkateTrainingApp({
               <p>Manage the technical focus, reusable level labels and session defaults.</p>
             </section>
             <section className="skate-card">
-              <div className="skate-section-heading"><div><p className="skate-eyebrow">TECHNICAL FOCUS</p><h2>Meta-skills</h2></div></div>
+              <div className="skate-section-heading"><div><p className="skate-eyebrow">TECHNICAL FOCUS</p><h2>{rotationCycle ? "Fundamentals" : "Meta-skills"}</h2></div></div>
+              {rotationCycle ? <p className="skate-helper-text">Each structured session gets the next fundamental in this list, starting over after the last one. New entries join at the end.</p> : null}
               <div className="skate-editable-list">
                 {data.metaSkills.map((skill) => (
                   <EditableNameRow key={`${skill.id}-${skill.name}`} id={skill.id} name={skill.name} deleteLabel={`Delete ${skill.name}`} onSave={saveMetaSkillName} onDelete={removeMetaSkill} />
@@ -1578,10 +1725,12 @@ export default function SkateTrainingApp({
               </form>
             </section>
 
-            <TrainingSettingsForm key={`${data.settings.sessions_per_week}`} settings={data.settings} busy={busy} onSave={(settings) => runMutation(
-              () => saveSkateTrainingSettings(user.id, settings),
-              "Weekly focus schedule saved.",
-            )} />
+            {rotationCycle ? null : (
+              <TrainingSettingsForm key={`${data.settings.sessions_per_week}`} settings={data.settings} busy={busy} onSave={(settings) => runMutation(
+                () => saveSkateTrainingSettings(user.id, settings),
+                "Weekly focus schedule saved.",
+              )} />
+            )}
           </div>
         ) : null}
 
