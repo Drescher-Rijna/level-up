@@ -28,6 +28,7 @@ import {
 } from "@/lib/cycle-generator";
 import { getTrickAffinityTags } from "@/lib/trick-affinity";
 import type {
+  GeneratedCycleFocus,
   GeneratedCycleSession,
   SkateFamily as CycleFamily,
   SkateStance as CycleStance,
@@ -198,16 +199,29 @@ function normalizeSessionResults(
 function cyclePayload(sessions: GeneratedCycleSession[], sessionNumberOffset = 0): CycleRpcSession[] {
   return sessions.map((session) => {
     const assignments: CycleRpcSession["assignments"] = [];
-    for (let slot = 0; slot < 3; slot += 1) {
-      const supersetA = session.supersetA[slot];
-      const supersetB = session.supersetB[slot];
-      assignments.push(
-        { superset: "A", slot_number: slot + 1, practice_role: "focus", stance_id: supersetA.stance, trick_id: supersetA.trickId },
-        { superset: "B", slot_number: slot + 1, practice_role: "support", stance_id: supersetB.stance, trick_id: supersetB.trickId },
-      );
+    for (const [superset, tricks] of [["A", session.supersetA], ["B", session.supersetB]] as const) {
+      tricks.forEach((trick, index) => {
+        const practiceRole = session.layout === "legacy"
+          ? superset === "A" ? "focus" : "support"
+          : index === 0 ? "focus" : "support";
+        assignments.push({
+          superset,
+          slot_number: index + 1,
+          practice_role: practiceRole,
+          stance_id: trick.stance,
+          trick_id: trick.trickId,
+        });
+      });
     }
     return { session_number: session.sessionNumber + sessionNumberOffset, assignments };
   });
+}
+
+function toGeneratedCycleFocus(rows: ReturnType<typeof makeGeneratorAssignments>): GeneratedCycleFocus {
+  const [first, second, third] = rows;
+  if (rows.length === 2 && first && second) return [first, second];
+  if (rows.length === 3 && first && second && third) return [first, second, third];
+  throw new Error("The active cycle has an unsupported number of focus combinations. Reload and check the database migration.");
 }
 
 function makeGeneratorAssignments(
@@ -363,23 +377,6 @@ function CycleSchedule({
             return `${trick?.name ?? "Trick unavailable"} · ${assignment.stance_id}`;
           })
           .join("  ·  ");
-        const renderTrick = (
-          superset: "A" | "B",
-          slotNumber: number,
-        ) => {
-          const trickAssignments = slots.filter((assignment) =>
-            assignment.superset === superset
-            && assignment.slot_number === slotNumber
-            && assignment.trick_id,
-          );
-          if (trickAssignments.length === 0) return null;
-          return (
-            <div className="skate-schedule-trick-slot" key={`${superset}-${slotNumber}`}>
-              <p>Trick {slotNumber}</p>
-              <TrickSummary data={data} assignments={trickAssignments} />
-            </div>
-          );
-        };
         return (
           <details className="skate-schedule-session" key={session.id}>
             <summary>
@@ -391,14 +388,24 @@ function CycleSchedule({
               <ChevronDown size={17} aria-hidden="true" />
             </summary>
             <div className="skate-schedule-supersets">
-              <section>
-                <h4>Focus combinations · 3 × 5</h4>
-                {[1, 2, 3].map((slot) => renderTrick("A", slot))}
-              </section>
-              <section>
-                <h4>Supporting combinations · 2 × 5</h4>
-                {[1, 2, 3].map((slot) => renderTrick("B", slot))}
-              </section>
+              {(["A", "B"] as const).map((superset) => {
+                const supersetAssignments = slots
+                  .filter((assignment) => assignment.superset === superset && assignment.trick_id)
+                  .sort((first, second) => first.slot_number - second.slot_number);
+                const focusCount = supersetAssignments.filter((assignment) => assignment.practice_role === "focus").length;
+                const supportCount = supersetAssignments.filter((assignment) => assignment.practice_role === "support").length;
+                return (
+                  <section key={superset}>
+                    <h4>Superset {superset} · {focusCount} focus · {supportCount} support</h4>
+                    {supersetAssignments.map((assignment) => (
+                      <div className="skate-schedule-trick-slot" key={assignment.id}>
+                        <p>{assignment.practice_role === "focus" ? "Focus trick" : "Supporting trick"}</p>
+                        <TrickSummary data={data} assignments={[assignment]} />
+                      </div>
+                    ))}
+                  </section>
+                );
+              })}
             </div>
           </details>
         );
@@ -464,6 +471,16 @@ function SessionLogger({
   const focusAssignments = assignments
     .filter((assignment) => assignment.practice_role === "focus" && assignment.trick_id)
     .sort((first, second) => first.slot_number - second.slot_number);
+  const assignmentsBySuperset = (["A", "B"] as const).map((superset) =>
+    assignments
+      .filter((assignment) => assignment.superset === superset && assignment.trick_id)
+      .sort((first, second) => first.slot_number - second.slot_number),
+  );
+  const hasPairedSupersetLayout = assignmentsBySuperset.every((supersetAssignments) =>
+    supersetAssignments.length === 3
+    && supersetAssignments.filter((assignment) => assignment.practice_role === "focus").length === 1
+    && supersetAssignments.filter((assignment) => assignment.practice_role === "support").length === 2,
+  );
 
   useEffect(() => {
     if (readySessionId !== cycleSession.id || finishing || results.length === 0) return;
@@ -589,12 +606,14 @@ function SessionLogger({
       <p className="skate-helper-text">
         {cycle.target_stage === null
           ? `Log the configured sets. Each trick advances if at least ${Math.ceil(data.settings.sets_per_trick * 2 / 3)} sets reach ${data.settings.benchmark_landed} landed attempts.`
-          : "Rotate through the six tricks each round. Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5."}
+          : hasPairedSupersetLayout
+            ? "Each superset has one focus trick and two supporting tricks. Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5."
+            : "Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5 attempts."}
       </p>
       <section className="skate-focus-summary" aria-label="Focus tricks for this session">
         <div className="skate-focus-summary-heading">
           <h3>Focus for this session</h3>
-          <small>3 combinations · 3 × 5</small>
+          <small>{focusAssignments.length} combinations · 3 × 5</small>
         </div>
         <div className="skate-focus-summary-list">
           {focusAssignments.map((assignment) => {
@@ -609,22 +628,29 @@ function SessionLogger({
         </div>
       </section>
       <div className="skate-interleaved-rounds">
-        {Array.from({ length: setsPerRound }, (_, setIndex) => (
-          <section className="skate-superset-card" key={`round-${setIndex}`}>
-            <div className="skate-superset-heading"><span>{setIndex + 1}</span><h3>Interleaved round {setIndex + 1}</h3><small>Focus · then support</small></div>
-            {assignments
-              .filter((assignment) => setIndex < (
-                cycle.target_stage === null
-                  ? data.settings.sets_per_trick
-                  : PRACTICE_SETS[assignment.practice_role]
-              ))
-              .sort((first, second) =>
-                first.slot_number - second.slot_number
-                || first.practice_role.localeCompare(second.practice_role),
-              )
-              .map((assignment) => renderSetRow(assignment, setIndex))}
-          </section>
-        ))}
+        {assignmentsBySuperset.map((supersetAssignments, supersetIndex) => {
+          const superset = supersetIndex === 0 ? "A" : "B";
+          const focusCount = supersetAssignments.filter((assignment) => assignment.practice_role === "focus").length;
+          const supportCount = supersetAssignments.filter((assignment) => assignment.practice_role === "support").length;
+          return (
+            <section className="skate-superset-card" key={superset}>
+              <div className="skate-superset-heading">
+                <span>{superset}</span>
+                <h3>Superset {superset}</h3>
+                <small>{focusCount} focus · {supportCount} support</small>
+              </div>
+              {Array.from({ length: setsPerRound }, (_, setIndex) =>
+                supersetAssignments
+                  .filter((assignment) => setIndex < (
+                    cycle.target_stage === null
+                      ? data.settings.sets_per_trick
+                      : PRACTICE_SETS[assignment.practice_role]
+                  ))
+                  .map((assignment) => renderSetRow(assignment, setIndex)),
+              )}
+            </section>
+          );
+        })}
       </div>
       <div className="skate-session-extra-fields">
         <label>
@@ -733,7 +759,7 @@ function TrainingSettingsForm({
           </select>
         </label>
       </div>
-      <p className="skate-helper-text">Focus combinations are trained in every session at 3 × 5. Supporting combinations use 2 × 5.</p>
+      <p className="skate-helper-text">Two focus combinations repeat every session at 3 × 5 attempts each. Four supporting combinations rotate at 2 × 5 attempts each.</p>
       <button className="skate-button skate-button-primary" type="submit" disabled={busy}>Save settings</button>
     </form>
   );
@@ -974,10 +1000,10 @@ export default function SkateTrainingApp({
       throw new Error("The active focus cycle was not found.");
     }
     const focusRows = makeGeneratorAssignments(sourceData, sourceData.cycleEligibleCombinations);
-    if (focusRows.length !== 3 || !sourceData.cycle.target_stage) {
+    if (![2, 3].includes(focusRows.length) || !sourceData.cycle.target_stage) {
       throw new Error("The active cycle is missing its focus snapshot. Reload and check the database migration.");
     }
-    const focus = focusRows as [typeof focusRows[number], typeof focusRows[number], typeof focusRows[number]];
+    const focus = toGeneratedCycleFocus(focusRows);
     const eligibleAssignments = makeGeneratorAssignments(
       sourceData,
       sourceData.eligibility.filter((row) => row.eligible),
@@ -1242,7 +1268,7 @@ export default function SkateTrainingApp({
                 <h2>{activeCycle ? currentCycleMeta?.name ?? "Training cycle" : "Ready to skate?"}</h2>
                 <p>{activeCycle
                   ? `${completedSessions} of ${data.cycleSessions.length} sessions completed`
-                  : draftCycle ? "Review and confirm your generated focus block." : "Choose three focus combinations and a meta-skill to start a block."}</p>
+                  : draftCycle ? "Review and confirm your generated focus block." : "Choose two focus combinations and a meta-skill to start a block."}</p>
               </div>
               {activeCycle ? (
                 <div className="skate-cycle-progress-ring"><strong>{data.cycleSessions.length ? Math.round((completedSessions / data.cycleSessions.length) * 100) : 0}%</strong><span>done</span></div>
@@ -1332,7 +1358,7 @@ export default function SkateTrainingApp({
             <section className="skate-page-intro">
               <p className="skate-eyebrow">COMPLETE ROTATION</p>
               <h2>Build your cycle</h2>
-              <p>Each session has two supersets of three tricks, with one eligible stance assignment per trick. The selected meta-skill stays with the entire cycle.</p>
+              <p>Each session has two supersets, each with one focus trick and two supporting tricks. The selected meta-skill stays with the entire cycle.</p>
             </section>
             {activeCycle ? (
               <section className="skate-card">
@@ -1340,7 +1366,12 @@ export default function SkateTrainingApp({
                   <div><p className="skate-eyebrow">ACTIVE CYCLE</p><h2>{currentCycleMeta?.name ?? "Meta-skill"}</h2></div>
                   <span className="skate-status-chip is-active">Confirmed</span>
                 </div>
-                <p className="skate-helper-text">Three focus combinations repeat every session; supporting combinations rotate to improve coverage. Eligibility edits do not change the active focus block.</p>
+                <p className="skate-helper-text">
+                  {activeCycle.eligible_combinations === 2
+                    ? "Two focus combinations repeat every session; four supporting combinations rotate to improve coverage."
+                    : "Three focus combinations repeat every session; supporting combinations rotate to improve coverage."}
+                  {" "}Eligibility edits do not change the active focus block.
+                </p>
                 <ProgressMeter value={completedSessions} max={data.cycleSessions.length} />
                 <p className="skate-cycle-count">{completedSessions} of {data.cycleSessions.length} sessions complete · {activeCycle.eligible_combinations} focus combinations · {activeCycle.sessions_per_week} sessions/week</p>
                 <CycleSchedule data={data} sessions={scheduleSessions} assignments={assignmentsBySession} />
@@ -1370,7 +1401,9 @@ export default function SkateTrainingApp({
                 </div>
                 <p className="skate-helper-text">{draftCycle.target_stage === null
                   ? "This draft uses the previous full-catalogue format. Regenerate it to create a focus block before confirmation."
-                  : "Review the focus block and its supporting combinations. Regenerate to refresh focus and support selection before confirming."}</p>
+                  : draftCycle.eligible_combinations === 2
+                    ? "Review the two focus tricks and their four supporting tricks. Regenerate to refresh the superset pairings before confirming."
+                    : "This legacy draft has three focus tricks and three supporting tricks. Regenerate it to use the new two-superset layout."}</p>
                 <p className="skate-cycle-count">{draftCycle.target_stage ?? "Stage not set"} target · {draftCycle.eligible_combinations} focus combinations · {data.cycleSessions.length} sessions</p>
                 <CycleSchedule data={data} sessions={scheduleSessions} assignments={assignmentsBySession} />
                 <div className="skate-action-row">
@@ -1413,12 +1446,12 @@ export default function SkateTrainingApp({
                     </select>
                     <div className="skate-cycle-explanation">
                       <strong>{eligibleCombinationCount} eligible combinations · {data.settings.sessions_per_week} sessions/week</strong>
-                      <span>Three combinations at the lowest available progression stage become the block focus. Every session repeats those focus combinations and adds three dynamically selected supporting combinations.</span>
+                      <span>Two combinations at the lowest available progression stage become the fixed cycle focus. Each session repeats them and adds four dynamically selected supporting combinations across two supersets.</span>
                     </div>
-                    <button className="skate-button skate-button-primary" type="button" disabled={busy || eligibleCombinationCount === 0} onClick={() => void generateCycle(false)}>
+                    <button className="skate-button skate-button-primary" type="button" disabled={busy || eligibleCombinationCount < 6} onClick={() => void generateCycle(false)}>
                       <Layers3 size={18} /> {busy ? "Generating..." : "Generate focus block"}
                     </button>
-                    {eligibleCombinationCount === 0 ? <p className="skate-helper-text">Include at least one trick/stance combination in Tricks before generating.</p> : null}
+                    {eligibleCombinationCount < 6 ? <p className="skate-helper-text">Include at least six eligible trick/stance combinations to generate two focus tricks and four supports.</p> : null}
                   </>
                 ) : (
                   <p className="skate-helper-text">Create a meta-skill in Settings before generating a cycle.</p>

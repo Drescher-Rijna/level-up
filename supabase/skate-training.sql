@@ -1069,6 +1069,7 @@ declare
   first_session_number integer;
   supplied_sessions integer;
   expected_sessions integer;
+  expected_focus_count integer;
 begin
   if jsonb_typeof(p_sessions) is distinct from 'array'
      or jsonb_array_length(coalesce(p_sessions, '[]'::jsonb)) = 0 then
@@ -1100,11 +1101,11 @@ begin
   if supplied_sessions <> expected_sessions then
     raise exception 'Generate exactly the configured number of weekly focus sessions.';
   end if;
-  if (
-    select count(*) from public.skate_cycle_eligible_combinations
-    where cycle_id = p_cycle_id
-  ) <> 3 then
-    raise exception 'A focus cycle must contain exactly three focus combinations.';
+  select count(*) into expected_focus_count
+  from public.skate_cycle_eligible_combinations
+  where cycle_id = p_cycle_id;
+  if expected_focus_count not in (2, 3) then
+    raise exception 'A focus cycle must contain two combinations (or three in a legacy cycle).';
   end if;
 
   if exists (
@@ -1116,7 +1117,7 @@ begin
     where jsonb_typeof(session.assignments) is distinct from 'array'
        or jsonb_array_length(coalesce(session.assignments, '[]'::jsonb)) <> 6
   ) then
-    raise exception 'Each session must contain three focus and three supporting combinations.';
+    raise exception 'Each session must contain six trick combinations.';
   end if;
 
   if exists (
@@ -1171,8 +1172,20 @@ begin
        or assignment.superset not in ('A', 'B')
        or assignment.slot_number not between 1 and 3
        or assignment.practice_role not in ('focus', 'support')
-       or (assignment.superset = 'A' and assignment.practice_role <> 'focus')
-       or (assignment.superset = 'B' and assignment.practice_role <> 'support')
+       or (
+         expected_focus_count = 2
+         and (
+           (assignment.slot_number = 1 and assignment.practice_role <> 'focus')
+           or (assignment.slot_number in (2, 3) and assignment.practice_role <> 'support')
+         )
+       )
+       or (
+         expected_focus_count = 3
+         and (
+           (assignment.superset = 'A' and assignment.practice_role <> 'focus')
+           or (assignment.superset = 'B' and assignment.practice_role <> 'support')
+         )
+       )
        or assignment.stance_id not in ('Regular', 'Switch', 'Nollie', 'Fakie')
        or assignment.trick_id is null
     union all
@@ -1194,9 +1207,11 @@ begin
       from supplied_assignments
       group by session_number
     ) session_counts
-    where focus_count <> 3 or support_count <> 3 or distinct_combinations <> 6
+    where focus_count <> expected_focus_count
+       or support_count <> 6 - expected_focus_count
+       or distinct_combinations <> 6
   ) then
-    raise exception 'Each session needs six unique eligible combinations in three focus and three support slots.';
+    raise exception 'Each session needs six unique combinations in two supersets with the cycle focus count.';
   end if;
 
   if exists (
@@ -1262,7 +1277,7 @@ begin
         where supplied.trick_id = focus.trick_id and supplied.stance_id = focus.stance_id
       )
   ) then
-    raise exception 'Every session must include all three focus combinations.';
+    raise exception 'Every session must include all cycle focus combinations.';
   end if;
 
   insert into public.skate_cycle_sessions (cycle_id, session_number)
@@ -1349,8 +1364,8 @@ begin
     raise exception 'Choose two or three focus sessions per week.';
   end if;
   if jsonb_typeof(p_focus_combinations) is distinct from 'array'
-     or jsonb_array_length(coalesce(p_focus_combinations, '[]'::jsonb)) <> 3 then
-    raise exception 'A cycle needs exactly three focus combinations.';
+     or jsonb_array_length(coalesce(p_focus_combinations, '[]'::jsonb)) <> 2 then
+    raise exception 'A cycle needs exactly two focus combinations.';
   end if;
   if not exists (
     select 1 from public.skate_meta_skills
@@ -1411,14 +1426,14 @@ begin
   ) or (
     select count(distinct (trick_id, stance_id))
     from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
-  ) <> 3 then
-    raise exception 'Choose three eligible combinations at the target stage with a progression path to its completion.';
+  ) <> 2 then
+    raise exception 'Choose two eligible combinations at the target stage with a progression path to its completion.';
   end if;
 
   insert into public.skate_cycles (
     user_id, meta_skill_id, target_stage, sessions_per_week, eligible_combinations
   )
-  values (current_user_id, p_meta_skill_id, p_target_stage, p_sessions_per_week, 3)
+  values (current_user_id, p_meta_skill_id, p_target_stage, p_sessions_per_week, 2)
   returning id into cycle_id;
 
   insert into public.skate_cycle_eligible_combinations (
@@ -1481,6 +1496,20 @@ begin
     where id = p_cycle_id and user_id = current_user_id and status = 'draft'
     for update
   ) then raise exception 'The cycle draft was not found.'; end if;
+  if p_target_stage is null or p_target_stage not in ('beginner', 'intermediate', 'advanced') then
+    raise exception 'Choose a valid progression target stage.';
+  end if;
+  if p_sessions_per_week is null or p_sessions_per_week not between 2 and 3 then
+    raise exception 'Choose two or three focus sessions per week.';
+  end if;
+  if jsonb_typeof(p_focus_combinations) is distinct from 'array'
+     or jsonb_array_length(coalesce(p_focus_combinations, '[]'::jsonb)) <> 2
+     or (
+       select count(distinct (trick_id, stance_id))
+       from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+     ) <> 2 then
+    raise exception 'A cycle needs exactly two unique focus combinations.';
+  end if;
 
   delete from public.skate_cycle_eligible_combinations
   where cycle_id = p_cycle_id;
@@ -1516,7 +1545,7 @@ begin
   update public.skate_cycles
   set target_stage = p_target_stage,
       sessions_per_week = p_sessions_per_week,
-      eligible_combinations = 3,
+      eligible_combinations = 2,
       created_at = now()
   where id = p_cycle_id and user_id = current_user_id;
 

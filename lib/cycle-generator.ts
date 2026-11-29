@@ -29,8 +29,13 @@ export type GeneratedSuperset = [
   EligibleTrickStance,
 ];
 
+export type GeneratedCycleFocus =
+  | [EligibleTrickStance, EligibleTrickStance]
+  | [EligibleTrickStance, EligibleTrickStance, EligibleTrickStance];
+
 export type GeneratedCycleSession = {
   sessionNumber: number;
+  layout: "paired" | "legacy";
   supersetA: GeneratedSuperset;
   supersetB: GeneratedSuperset;
 };
@@ -70,7 +75,7 @@ export function chooseFocusCombinations(
   assignments: EligibleTrickStance[],
   recentlyFocused: string[] = [],
   random: () => number = Math.random,
-): { focus: GeneratedSuperset; targetTier: ProgressionTier } {
+): { focus: [EligibleTrickStance, EligibleTrickStance]; targetTier: ProgressionTier } {
   const recentOrder = new Map(recentlyFocused.map((key, index) => [key, index]));
   const candidatesByTier = TIER_ORDER.map((tier) => ({
     tier,
@@ -79,9 +84,9 @@ export function chooseFocusCombinations(
       return currentTier === tier && tierCanComplete(assignment, tier);
     }),
   }));
-  const target = candidatesByTier.find(({ candidates }) => candidates.length >= 3);
+  const target = candidatesByTier.find(({ candidates }) => candidates.length >= 2);
   if (!target) {
-    throw new Error("Set up at least three eligible trick/stance progressions with labels in the current and next stage.");
+    throw new Error("Set up at least two eligible trick/stance progressions with labels in the current and next stage.");
   }
 
   const candidates = shuffle(target.candidates, random).sort((first, second) => {
@@ -90,36 +95,37 @@ export function chooseFocusCombinations(
     return first.progressionPosition - second.progressionPosition
       || secondRecent - firstRecent;
   });
-  const [first, second, third] = candidates;
-  if (!first || !second || !third) {
-    throw new Error("Could not select three focus trick/stance combinations.");
+  const [first, second] = candidates;
+  if (!first || !second) {
+    throw new Error("Could not select two focus trick/stance combinations.");
   }
-  return { focus: [first, second, third], targetTier: target.tier };
+  return { focus: [first, second], targetTier: target.tier };
 }
 
 function affinityOverlap(first: EligibleTrickStance, second: EligibleTrickStance) {
   return first.affinityTags.filter((tag) => second.affinityTags.includes(tag)).length;
 }
 
-function chooseSupportingTriple(
+function chooseSupportingCombinations(
   assignments: EligibleTrickStance[],
-  focus: GeneratedSuperset,
+  focus: EligibleTrickStance[],
+  supportCount: 3 | 4,
   recentlySupported: string[],
   excludedThisBatch: Set<string>,
   random: () => number,
-): GeneratedSuperset {
+): EligibleTrickStance[] {
   const focusKeys = new Set(focus.map(keyOf));
   const recentOrder = new Map(recentlySupported.map((key, index) => [key, index]));
   const selected: EligibleTrickStance[] = [];
 
-  while (selected.length < 3) {
+  while (selected.length < supportCount) {
     const usedStances = new Set([...focus, ...selected].map((row) => row.stance));
     let candidates = assignments.filter((assignment) =>
       !focusKeys.has(keyOf(assignment))
       && !selected.some((row) => keyOf(row) === keyOf(assignment)),
     );
     if (candidates.length === 0) {
-      throw new Error("At least three eligible supporting combinations outside the focus are required.");
+      throw new Error(`At least ${supportCount} eligible supporting combinations outside the focus are required.`);
     }
     const notUsedYet = candidates.filter((assignment) => !excludedThisBatch.has(keyOf(assignment)));
     if (notUsedYet.length > 0) candidates = notUsedYet;
@@ -143,15 +149,11 @@ function chooseSupportingTriple(
     selected.push(chosen);
   }
 
-  const [first, second, third] = selected;
-  if (!first || !second || !third) {
-    throw new Error("Could not fill the three supporting slots.");
-  }
-  return [first, second, third];
+  return selected;
 }
 
 export function generateCycleSessions(
-  focus: GeneratedSuperset,
+  focus: GeneratedCycleFocus,
   eligibleAssignments: EligibleTrickStance[],
   sessionCount = 3,
   recentlySupported: string[] = [],
@@ -161,27 +163,49 @@ export function generateCycleSessions(
     throw new Error("A cycle needs at least one generated session.");
   }
   const focusKeys = new Set(focus.map(keyOf));
-  if (focusKeys.size !== 3) {
+  if (focusKeys.size !== focus.length) {
     throw new Error("Focus combinations must be unique.");
   }
 
   const supportedThisBatch = new Set<string>();
   const sessions: GeneratedCycleSession[] = [];
   for (let index = 0; index < sessionCount; index += 1) {
-    const sessionFocus = shuffle(focus, random) as GeneratedSuperset;
-    const supports = chooseSupportingTriple(
+    const sessionFocus = focus.length === 2 ? [...focus] : shuffle(focus, random);
+    const supports = chooseSupportingCombinations(
       eligibleAssignments,
       sessionFocus,
+      focus.length === 2 ? 4 : 3,
       recentlySupported,
       supportedThisBatch,
       random,
     );
     supports.forEach((assignment) => supportedThisBatch.add(keyOf(assignment)));
-    sessions.push({
-      sessionNumber: index + 1,
-      supersetA: sessionFocus,
-      supersetB: supports,
-    });
+
+    if (focus.length === 2) {
+      const [focusA, focusB] = sessionFocus;
+      const [supportA1, supportA2, supportB1, supportB2] = supports;
+      if (!focusA || !focusB || !supportA1 || !supportA2 || !supportB1 || !supportB2) {
+        throw new Error("Could not fill two supersets with one focus and two supporting combinations each.");
+      }
+      sessions.push({
+        sessionNumber: index + 1,
+        layout: "paired",
+        supersetA: [focusA, supportA1, supportA2],
+        supersetB: [focusB, supportB1, supportB2],
+      });
+    } else {
+      const [focusA, focusB, focusC] = sessionFocus;
+      const [supportA, supportB, supportC] = supports;
+      if (!focusA || !focusB || !focusC || !supportA || !supportB || !supportC) {
+        throw new Error("Could not fill the legacy three-focus session layout.");
+      }
+      sessions.push({
+        sessionNumber: index + 1,
+        layout: "legacy",
+        supersetA: [focusA, focusB, focusC],
+        supersetB: [supportA, supportB, supportC],
+      });
+    }
   }
   return sessions;
 }
