@@ -3,8 +3,8 @@
 --
 -- Data safety: this file never updates or deletes practice sessions, set results,
 -- progression stages, trick/stance progress or progression history. The only
--- existing rows it touches are cycles, and only when you press "Start rolling
--- rotation" (start_skate_rotation): draft cycles and never-logged active blocks
+-- existing rows it touches are cycles, and only when the app first starts the
+-- rotation (start_skate_rotation): draft cycles and never-logged active blocks
 -- are deleted; an active block with logged sessions is marked completed so its
 -- history is kept.
 
@@ -350,11 +350,168 @@ begin
 end;
 $$;
 
-create or replace function public.save_skate_focus_trick(
-  p_name text,
-  p_variants jsonb
+-- Focus tricks are managed per trick/stance from the trick list. A trick/stance can be in
+-- at most one focus trick, and a focus trick links at most two of them (e.g. BS + FS).
+drop function if exists public.save_skate_focus_trick(text, jsonb);
+drop function if exists public.delete_skate_focus_trick(uuid);
+drop function if exists public.move_skate_focus_trick(uuid, integer);
+
+create or replace function public.refresh_skate_focus_trick_name(p_focus_trick_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  variant_names text[];
+  variant_stances text[];
+  base_name text;
+  new_name text;
+begin
+  select array_agg(trick.name order by variant.sort_order), array_agg(variant.stance_id order by variant.sort_order)
+  into variant_names, variant_stances
+  from public.skate_focus_trick_variants variant
+  join public.skate_tricks trick on trick.id = variant.trick_id
+  where variant.focus_trick_id = p_focus_trick_id;
+  if variant_names is null then return; end if;
+
+  if cardinality(variant_names) = 1 then
+    new_name := variant_names[1]
+      || case when variant_stances[1] = 'Regular' then '' else ' (' || variant_stances[1] || ')' end;
+  elsif variant_stances[1] = variant_stances[2]
+    and variant_names[1] ~ '^(BS|FS) ' and variant_names[2] ~ '^(BS|FS) '
+    and left(variant_names[1], 2) <> left(variant_names[2], 2)
+    and substr(variant_names[1], 4) = substr(variant_names[2], 4) then
+    -- "BS 50-50" + "FS 50-50" -> "50-50 (BS + FS)"
+    base_name := substr(variant_names[1], 4);
+    new_name := base_name || ' (BS + FS'
+      || case when variant_stances[1] = 'Regular' then '' else ', ' || variant_stances[1] end || ')';
+  else
+    select string_agg(
+      name || case when stance = 'Regular' then '' else ' (' || stance || ')' end,
+      ' + ' order by ordinality
+    )
+    into new_name
+    from unnest(variant_names, variant_stances) with ordinality as item(name, stance, ordinality);
+  end if;
+
+  update public.skate_focus_tricks set name = left(new_name, 80) where id = p_focus_trick_id;
+end;
+$$;
+
+create or replace function public.set_skate_focus(
+  p_trick_id uuid,
+  p_stance_id text,
+  p_focus boolean
 )
-returns uuid
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  current_user_id uuid := auth.uid();
+  existing_focus_id uuid;
+  new_focus_id uuid;
+begin
+  if current_user_id is null then raise exception 'Sign in is required.'; end if;
+  if p_focus is null
+     or not exists (select 1 from public.skate_tricks where id = p_trick_id)
+     or not exists (select 1 from public.skate_stances where id = p_stance_id) then
+    raise exception 'Choose a valid trick and stance.';
+  end if;
+  -- Serialise focus changes per user so double taps cannot create duplicates.
+  perform pg_advisory_xact_lock(hashtext('skate_focus:' || current_user_id::text));
+
+  select variant.focus_trick_id into existing_focus_id
+  from public.skate_focus_trick_variants variant
+  join public.skate_focus_tricks focus on focus.id = variant.focus_trick_id
+  where focus.user_id = current_user_id
+    and variant.trick_id = p_trick_id
+    and variant.stance_id = p_stance_id;
+
+  if p_focus then
+    if existing_focus_id is not null then return; end if;
+    insert into public.skate_focus_tricks (user_id, name, position)
+    values (
+      current_user_id,
+      'Focus trick',
+      coalesce((select max(position) from public.skate_focus_tricks where user_id = current_user_id), 0) + 1
+    )
+    returning id into new_focus_id;
+    insert into public.skate_focus_trick_variants (focus_trick_id, trick_id, stance_id, sort_order)
+    values (new_focus_id, p_trick_id, p_stance_id, 1);
+    perform public.refresh_skate_focus_trick_name(new_focus_id);
+    return;
+  end if;
+
+  if existing_focus_id is null then return; end if;
+  -- Logged sessions keep their trick/stance; only the focus link is removed.
+  delete from public.skate_focus_trick_variants
+  where focus_trick_id = existing_focus_id
+    and trick_id = p_trick_id
+    and stance_id = p_stance_id;
+  if exists (select 1 from public.skate_focus_trick_variants where focus_trick_id = existing_focus_id) then
+    update public.skate_focus_trick_variants set sort_order = 1 where focus_trick_id = existing_focus_id;
+    perform public.refresh_skate_focus_trick_name(existing_focus_id);
+  else
+    delete from public.skate_focus_tricks where id = existing_focus_id;
+  end if;
+end;
+$$;
+
+create or replace function public.link_skate_focus_tricks(
+  p_focus_trick_id uuid,
+  p_partner_focus_trick_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  current_user_id uuid := auth.uid();
+  keeper record;
+  absorbed record;
+begin
+  if current_user_id is null then raise exception 'Sign in is required.'; end if;
+  if p_focus_trick_id is null or p_partner_focus_trick_id is null
+     or p_focus_trick_id = p_partner_focus_trick_id then
+    raise exception 'Choose two different focus tricks to link.';
+  end if;
+  perform pg_advisory_xact_lock(hashtext('skate_focus:' || current_user_id::text));
+
+  if (
+    select count(*)
+    from public.skate_focus_tricks focus
+    where focus.id in (p_focus_trick_id, p_partner_focus_trick_id)
+      and focus.user_id = current_user_id
+      and (select count(*) from public.skate_focus_trick_variants variant
+           where variant.focus_trick_id = focus.id) = 1
+  ) <> 2 then
+    raise exception 'Only two unlinked focus tricks of yours can be linked.';
+  end if;
+
+  -- The one earlier in the rotation keeps its place; its side leads first.
+  select id into keeper
+  from public.skate_focus_tricks
+  where id in (p_focus_trick_id, p_partner_focus_trick_id)
+  order by position, id
+  limit 1;
+  select id into absorbed
+  from public.skate_focus_tricks
+  where id in (p_focus_trick_id, p_partner_focus_trick_id) and id <> keeper.id;
+
+  update public.skate_focus_trick_variants
+  set focus_trick_id = keeper.id, sort_order = 2
+  where focus_trick_id = absorbed.id;
+  delete from public.skate_focus_tricks where id = absorbed.id;
+  perform public.refresh_skate_focus_trick_name(keeper.id);
+end;
+$$;
+
+create or replace function public.unlink_skate_focus_trick(p_focus_trick_id uuid)
+returns void
 language plpgsql
 security definer
 set search_path = public
@@ -362,110 +519,39 @@ as $$
 declare
   current_user_id uuid := auth.uid();
   new_focus_id uuid;
-  variant_count integer;
 begin
   if current_user_id is null then raise exception 'Sign in is required.'; end if;
-  if p_name is null or char_length(btrim(p_name)) not between 1 and 80 then
-    raise exception 'Give the focus trick a name (1-80 characters).';
-  end if;
-  if jsonb_typeof(p_variants) is distinct from 'array' then
-    raise exception 'Choose one to three trick/stance variants.';
-  end if;
-
-  select count(*) into variant_count
-  from (
-    select distinct variant.trick_id, variant.stance_id
-    from jsonb_to_recordset(p_variants) as variant(trick_id uuid, stance_id text)
-    join public.skate_tricks trick on trick.id = variant.trick_id
-    join public.skate_stances stance on stance.id = variant.stance_id
-  ) valid_variants;
-  if variant_count not between 1 and 3 or variant_count <> jsonb_array_length(p_variants) then
-    raise exception 'Choose one to three different, valid trick/stance variants.';
+  perform pg_advisory_xact_lock(hashtext('skate_focus:' || current_user_id::text));
+  if not exists (
+    select 1 from public.skate_focus_tricks focus
+    where focus.id = p_focus_trick_id
+      and focus.user_id = current_user_id
+      and (select count(*) from public.skate_focus_trick_variants variant
+           where variant.focus_trick_id = focus.id) = 2
+  ) then
+    raise exception 'The linked focus trick was not found.';
   end if;
 
+  -- The second side becomes its own focus trick at the end of the rotation.
   insert into public.skate_focus_tricks (user_id, name, position)
   values (
     current_user_id,
-    btrim(p_name),
-    coalesce((select max(position) from public.skate_focus_tricks where user_id = current_user_id), 0) + 1
+    'Focus trick',
+    (select max(position) from public.skate_focus_tricks where user_id = current_user_id) + 1
   )
   returning id into new_focus_id;
 
-  insert into public.skate_focus_trick_variants (focus_trick_id, trick_id, stance_id, sort_order)
-  select new_focus_id, (item.value ->> 'trick_id')::uuid, item.value ->> 'stance_id', item.ordinality::integer
-  from jsonb_array_elements(p_variants) with ordinality as item(value, ordinality);
+  update public.skate_focus_trick_variants
+  set focus_trick_id = new_focus_id, sort_order = 1
+  where focus_trick_id = p_focus_trick_id
+    and sort_order = (
+      select max(sort_order) from public.skate_focus_trick_variants
+      where focus_trick_id = p_focus_trick_id
+    );
+  update public.skate_focus_trick_variants set sort_order = 1 where focus_trick_id = p_focus_trick_id;
 
-  return new_focus_id;
-end;
-$$;
-
-create or replace function public.delete_skate_focus_trick(p_focus_trick_id uuid)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-begin
-  if auth.uid() is null then raise exception 'Sign in is required.'; end if;
-  -- Logged sessions keep their trick/stance; only the link to this focus trick is cleared.
-  delete from public.skate_focus_tricks
-  where id = p_focus_trick_id and user_id = auth.uid();
-  if not found then raise exception 'The focus trick was not found.'; end if;
-end;
-$$;
-
-create or replace function public.move_skate_focus_trick(
-  p_focus_trick_id uuid,
-  p_direction integer
-)
-returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
-declare
-  current_user_id uuid := auth.uid();
-  moving record;
-  neighbour record;
-begin
-  if current_user_id is null then raise exception 'Sign in is required.'; end if;
-  if p_direction not in (-1, 1) then raise exception 'Move up or down by one place.'; end if;
-
-  select id, position into moving
-  from public.skate_focus_tricks
-  where id = p_focus_trick_id and user_id = current_user_id
-  for update;
-  if not found then raise exception 'The focus trick was not found.'; end if;
-
-  select id, position into neighbour
-  from public.skate_focus_tricks
-  where user_id = current_user_id
-    and id <> moving.id
-    and case when p_direction < 0
-      then (position, id) < (moving.position, moving.id)
-      else (position, id) > (moving.position, moving.id)
-    end
-  order by
-    case when p_direction < 0 then position end desc,
-    case when p_direction < 0 then id end desc,
-    case when p_direction > 0 then position end,
-    case when p_direction > 0 then id end
-  limit 1
-  for update;
-  if not found then return; end if;
-
-  if neighbour.position = moving.position then
-    -- Equal positions (should not happen): separate them so the order is defined.
-    update public.skate_focus_tricks
-    set position = position + 1
-    where user_id = current_user_id and position > moving.position;
-    update public.skate_focus_tricks
-    set position = moving.position + 1
-    where id = case when p_direction < 0 then moving.id else neighbour.id end;
-  else
-    update public.skate_focus_tricks set position = neighbour.position where id = moving.id;
-    update public.skate_focus_tricks set position = moving.position where id = neighbour.id;
-  end if;
+  perform public.refresh_skate_focus_trick_name(p_focus_trick_id);
+  perform public.refresh_skate_focus_trick_name(new_focus_id);
 end;
 $$;
 
@@ -889,18 +975,19 @@ revoke all on function public.seed_default_skate_focus_tricks(uuid) from public,
 revoke all on function public.validate_skate_rotation_results(uuid, jsonb) from public, anon, authenticated;
 
 revoke all on function public.start_skate_rotation() from public, anon;
-revoke all on function public.save_skate_focus_trick(text, jsonb) from public, anon;
-revoke all on function public.delete_skate_focus_trick(uuid) from public, anon;
-revoke all on function public.move_skate_focus_trick(uuid, integer) from public, anon;
+revoke all on function public.refresh_skate_focus_trick_name(uuid) from public, anon, authenticated;
+revoke all on function public.set_skate_focus(uuid, text, boolean) from public, anon;
+revoke all on function public.link_skate_focus_tricks(uuid, uuid) from public, anon;
+revoke all on function public.unlink_skate_focus_trick(uuid) from public, anon;
 revoke all on function public.start_skate_rotation_session(jsonb) from public, anon;
 revoke all on function public.discard_skate_rotation_session(uuid) from public, anon;
 revoke all on function public.save_skate_rotation_draft(uuid, jsonb, integer, text) from public, anon;
 revoke all on function public.complete_skate_rotation_session(uuid, integer, text, jsonb) from public, anon;
 
 grant execute on function public.start_skate_rotation() to authenticated;
-grant execute on function public.save_skate_focus_trick(text, jsonb) to authenticated;
-grant execute on function public.delete_skate_focus_trick(uuid) to authenticated;
-grant execute on function public.move_skate_focus_trick(uuid, integer) to authenticated;
+grant execute on function public.set_skate_focus(uuid, text, boolean) to authenticated;
+grant execute on function public.link_skate_focus_tricks(uuid, uuid) to authenticated;
+grant execute on function public.unlink_skate_focus_trick(uuid) to authenticated;
 grant execute on function public.start_skate_rotation_session(jsonb) to authenticated;
 grant execute on function public.discard_skate_rotation_session(uuid) to authenticated;
 grant execute on function public.save_skate_rotation_draft(uuid, jsonb, integer, text) to authenticated;
