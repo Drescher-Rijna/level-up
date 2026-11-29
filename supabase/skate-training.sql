@@ -1962,29 +1962,33 @@ begin
       next_stage.id, next_label.name
   loop
     if progression.practice_role = 'focus'
-       and (target_stage is null or progression.current_stage_id is null
-         or case target_stage
-           when 'advanced' then progression.current_position < (
+       and (
+         target_stage is null
+         or progression.current_stage_id is null
+         or (
+           target_stage = 'advanced'
+           and progression.current_position < (
              select max(stage.position)
              from public.skate_progression_stages stage
              where stage.user_id = current_user_id
                and stage.trick_id = progression.trick_id
                and stage.stance_id = progression.stance_id
            )
-           else case progression.current_tier
-             when 'beginner' then 1
-             when 'intermediate' then 2
-             else 3
-           end <= case target_stage
-             when 'beginner' then 1
-             when 'intermediate' then 2
-             else 3
-           end
-         end)
-       and progression.passed_sets >= case when target_stage is null
-         then ceil(settings.sets_per_trick * 2.0 / 3.0)::integer
-         else 2
-       end
+         )
+         or (
+           target_stage = 'beginner'
+           and progression.current_tier = 'beginner'
+         )
+         or (
+           target_stage = 'intermediate'
+           and progression.current_tier in ('beginner', 'intermediate')
+         )
+       )
+       and (
+         (target_stage is null
+           and progression.passed_sets >= ceil(settings.sets_per_trick * 2.0 / 3.0)::integer)
+         or (target_stage is not null and progression.passed_sets >= 2)
+       )
        and progression.next_stage_id is not null
        and progression.next_label is not null then
       update public.skate_trick_stance_progress
