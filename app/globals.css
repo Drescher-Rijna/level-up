@@ -3567,6 +3567,66 @@ a {
   font-size: 10px;
 }
 
+.skate-focus-summary {
+  border: 1px solid rgba(211, 243, 107, 0.38);
+  border-radius: 16px;
+  background: rgba(211, 243, 107, 0.07);
+  padding: 12px;
+}
+
+.skate-focus-summary-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skate-focus-summary-heading h3 {
+  margin: 0;
+  color: var(--skate-lime);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.skate-focus-summary-heading small {
+  color: #bec9b3;
+  font-size: 10px;
+}
+
+.skate-focus-summary-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin-top: 9px;
+}
+
+.skate-focus-trick {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid rgba(211, 243, 107, 0.2);
+  border-radius: 11px;
+  background: #171b16;
+  padding: 8px;
+}
+
+.skate-focus-trick strong {
+  overflow: hidden;
+  color: #f2f4ee;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skate-focus-trick span {
+  color: var(--skate-lime);
+  font-size: 9px;
+  font-weight: 850;
+  text-transform: uppercase;
+}
+
 .skate-set-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -3624,6 +3684,12 @@ a {
   font-size: 10px;
 }
 
+.skate-attempt-cell.is-focus {
+  border-color: rgba(211, 243, 107, 0.55);
+  background: linear-gradient(135deg, rgba(211, 243, 107, 0.11), #1d221d 58%);
+  box-shadow: inset 3px 0 0 var(--skate-lime);
+}
+
 .skate-attempt-name {
   display: flex;
   min-width: 0;
@@ -3631,11 +3697,19 @@ a {
   gap: 3px;
 }
 
-.skate-attempt-name > span {
+.skate-attempt-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skate-attempt-title > span {
   color: var(--skate-lime);
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 800;
-  text-transform: uppercase;
+  text-transform: none;
 }
 
 .skate-attempt-name small {
@@ -3644,6 +3718,22 @@ a {
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.skate-practice-role {
+  flex: none;
+  border-radius: 999px;
+  background: #30352e;
+  padding: 3px 7px;
+  color: #bac2b4;
+  font-size: 9px;
+  font-weight: 850;
+  text-transform: uppercase;
+}
+
+.skate-practice-role.is-focus {
+  background: var(--skate-lime);
+  color: #171b16;
 }
 
 .skate-count-control {
@@ -3772,6 +3862,15 @@ a {
   flex: 1;
   font-size: 12px;
   font-weight: 800;
+}
+
+.skate-session-focus-summary {
+  max-width: 48%;
+  overflow: hidden;
+  color: var(--skate-lime);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .skate-schedule-session[open] summary > svg {

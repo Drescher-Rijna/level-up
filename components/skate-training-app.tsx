@@ -355,6 +355,14 @@ function CycleSchedule({
     <div className={`skate-schedule${compact ? " is-compact" : ""}`}>
       {sessions.map((session) => {
         const slots = assignments.filter((assignment) => assignment.cycle_session_id === session.id);
+        const focusSummary = slots
+          .filter((assignment) => assignment.practice_role === "focus" && assignment.trick_id)
+          .sort((first, second) => first.slot_number - second.slot_number)
+          .map((assignment) => {
+            const trick = getTrick(data, assignment.trick_id);
+            return `${trick?.name ?? "Trick unavailable"} · ${assignment.stance_id}`;
+          })
+          .join("  ·  ");
         const renderTrick = (
           superset: "A" | "B",
           slotNumber: number,
@@ -376,6 +384,7 @@ function CycleSchedule({
           <details className="skate-schedule-session" key={session.id}>
             <summary>
               <span>Session {session.session_number}</span>
+              {focusSummary ? <span className="skate-session-focus-summary">{focusSummary}</span> : null}
               <span className={`skate-status-chip${session.status === "completed" ? " is-done" : ""}`}>
                 {session.status === "completed" ? "Completed" : "Planned"}
               </span>
@@ -452,6 +461,9 @@ function SessionLogger({
   const setsPerRound = cycle.target_stage === null
     ? data.settings.sets_per_trick
     : 3;
+  const focusAssignments = assignments
+    .filter((assignment) => assignment.practice_role === "focus" && assignment.trick_id)
+    .sort((first, second) => first.slot_number - second.slot_number);
 
   useEffect(() => {
     if (readySessionId !== cycleSession.id || finishing || results.length === 0) return;
@@ -524,13 +536,19 @@ function SessionLogger({
   const renderSetRow = (assignment: SkateCycleSessionTrick, setIndex: number) => {
     const trick = getTrick(data, assignment.trick_id);
     const landed = results.find((result) => result.assignment_id === assignment.id)?.sets[setIndex] ?? 0;
+    const isFocus = assignment.practice_role === "focus";
     return (
       <div className="skate-set-row" key={`${assignment.id}-${setIndex}`}>
         <span className="skate-set-number">Set {setIndex + 1}</span>
-        <div className="skate-attempt-cell">
+        <div className={`skate-attempt-cell${isFocus ? " is-focus" : ""}`}>
           <div className="skate-attempt-name">
-            <span>{trick?.name ?? "Trick unavailable"} · {assignment.stance_id}</span>
-            <small>{assignment.practice_role === "focus" ? "Focus" : "Support"} · {getStageLabel(data, assignment.trick_id ?? "", assignment.stance_id)}</small>
+            <div className="skate-attempt-title">
+              <span>{trick?.name ?? "Trick unavailable"} · {assignment.stance_id}</span>
+              <small className={`skate-practice-role${isFocus ? " is-focus" : ""}`}>
+                {isFocus ? "Focus" : "Support"}
+              </small>
+            </div>
+            <small>{getStageLabel(data, assignment.trick_id ?? "", assignment.stance_id)}</small>
           </div>
           <div className="skate-count-control">
             <button
@@ -573,6 +591,23 @@ function SessionLogger({
           ? `Log the configured sets. Each trick advances if at least ${Math.ceil(data.settings.sets_per_trick * 2 / 3)} sets reach ${data.settings.benchmark_landed} landed attempts.`
           : "Rotate through the six tricks each round. Focus tricks use 3 × 5 attempts; supporting tricks use 2 × 5."}
       </p>
+      <section className="skate-focus-summary" aria-label="Focus tricks for this session">
+        <div className="skate-focus-summary-heading">
+          <h3>Focus for this session</h3>
+          <small>3 combinations · 3 × 5</small>
+        </div>
+        <div className="skate-focus-summary-list">
+          {focusAssignments.map((assignment) => {
+            const trick = getTrick(data, assignment.trick_id);
+            return (
+              <div className="skate-focus-trick" key={assignment.id}>
+                <strong>{trick?.name ?? "Trick unavailable"}</strong>
+                <span>{assignment.stance_id}</span>
+              </div>
+            );
+          })}
+        </div>
+      </section>
       <div className="skate-interleaved-rounds">
         {Array.from({ length: setsPerRound }, (_, setIndex) => (
           <section className="skate-superset-card" key={`round-${setIndex}`}>
