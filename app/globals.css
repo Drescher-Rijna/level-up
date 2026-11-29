@@ -3521,6 +3521,23 @@ a {
   padding: 12px;
 }
 
+.skate-interleaved-rounds {
+  display: grid;
+  gap: 9px;
+}
+
+.skate-stage-group + .skate-stage-group {
+  margin-top: 14px;
+}
+
+.skate-stage-group h4 {
+  margin: 0;
+  color: var(--skate-lime);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
 .skate-superset-heading {
   justify-content: flex-start;
   gap: 9px;

@@ -31,6 +31,8 @@ export type SkateLevelLabel = {
   name: string;
 };
 
+export type SkateProgressionTier = "beginner" | "intermediate" | "advanced";
+
 export type SkateEligibility = {
   id: string;
   trick_id: string;
@@ -44,24 +46,29 @@ export type SkateProgressionStage = {
   stance_id: SkateStance["id"];
   label_id: string;
   position: number;
+  stage_tier: SkateProgressionTier;
 };
 
 export type SkateTrickStanceProgress = {
   trick_id: string;
   stance_id: SkateStance["id"];
   current_stage_id: string | null;
+  acquired: boolean;
 };
 
 export type SkateTrainingSettings = {
   sets_per_trick: number;
   attempts_per_set: number;
   benchmark_landed: number;
+  sessions_per_week: 2 | 3;
 };
 
 export type SkateCycle = {
   id: string;
   meta_skill_id: string;
   status: "draft" | "active" | "completed";
+  target_stage: SkateProgressionTier | null;
+  sessions_per_week: 2 | 3;
   eligible_combinations: number;
   created_at: string;
   confirmed_at: string | null;
@@ -85,6 +92,7 @@ export type SkateCycleSessionTrick = {
   cycle_session_id: string;
   superset: "A" | "B";
   slot_number: number;
+  practice_role: "focus" | "support";
   stance_id: SkateStance["id"];
   trick_id: string | null;
   progression_stage_id: string | null;
@@ -223,7 +231,7 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
     loadAllPages<SkateProgressionStage>(
       "trick progression stages",
       (from, to) => client.from("skate_progression_stages")
-        .select("id, trick_id, stance_id, label_id, position")
+        .select("id, trick_id, stance_id, label_id, position, stage_tier")
         .eq("user_id", userId)
         .order("trick_id")
         .order("stance_id")
@@ -231,9 +239,9 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
         .order("id")
         .range(from, to),
     ),
-    client.from("skate_trick_stance_progress").select("trick_id, stance_id, current_stage_id").eq("user_id", userId),
-    client.from("skate_training_settings").select("sets_per_trick, attempts_per_set, benchmark_landed").eq("user_id", userId).maybeSingle(),
-    client.from("skate_cycles").select("id, meta_skill_id, status, eligible_combinations, created_at, confirmed_at, completed_at").eq("user_id", userId).in("status", ["draft", "active"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
+    client.from("skate_trick_stance_progress").select("trick_id, stance_id, current_stage_id, acquired").eq("user_id", userId),
+    client.from("skate_training_settings").select("sets_per_trick, attempts_per_set, benchmark_landed, sessions_per_week").eq("user_id", userId).maybeSingle(),
+    client.from("skate_cycles").select("id, meta_skill_id, status, target_stage, sessions_per_week, eligible_combinations, created_at, confirmed_at, completed_at").eq("user_id", userId).in("status", ["draft", "active"]).order("created_at", { ascending: false }).limit(1).maybeSingle(),
     client.from("skate_practice_sessions").select("id, cycle_id, cycle_session_id, duration_minutes, notes, completed_at").eq("user_id", userId).order("completed_at", { ascending: false }).limit(30),
     loadAllPages<SkateProgressionHistory>(
       "progression history",
@@ -262,11 +270,15 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
   const cycleSessions = requireData<SkateCycleSession[]>(cycleSessionsResult, "cycle sessions");
   const sessionIds = cycleSessions.map((session) => session.id);
   const practiceIds = practices.map((session) => session.id);
+  const sessionIdsForAssignments = [...new Set([
+    ...sessionIds,
+    ...practices.map((session) => session.cycle_session_id),
+  ])];
   const [assignmentsResult, draftsResult, setResultsResult] = await Promise.all([
-    sessionIds.length
+    sessionIdsForAssignments.length
       ? client.from("skate_cycle_session_tricks")
-        .select("id, cycle_session_id, superset, slot_number, stance_id, trick_id, progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot")
-        .in("cycle_session_id", sessionIds)
+        .select("id, cycle_session_id, superset, slot_number, practice_role, stance_id, trick_id, progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot")
+        .in("cycle_session_id", sessionIdsForAssignments)
         .order("slot_number")
         .order("stance_id")
       : Promise.resolve({ data: [] as SkateCycleSessionTrick[], error: null }),
@@ -314,10 +326,16 @@ export async function loadSkateTrainingData(userId: string): Promise<SkateTraini
 
 export async function createSkateCycleDraft(
   metaSkillId: string,
+  targetStage: SkateProgressionTier,
+  focusCombinations: { trick_id: string; stance_id: SkateStance["id"] }[],
+  sessionsPerWeek: 2 | 3,
   sessions: unknown[],
 ): Promise<string> {
   const { data, error } = await getClient().rpc("create_skate_cycle_draft", {
     p_meta_skill_id: metaSkillId,
+    p_target_stage: targetStage,
+    p_focus_combinations: focusCombinations,
+    p_sessions_per_week: sessionsPerWeek,
     p_sessions: sessions,
   });
   if (error) throw new Error(`Could not generate cycle: ${error.message}`);
@@ -325,12 +343,29 @@ export async function createSkateCycleDraft(
   return data;
 }
 
-export async function regenerateSkateCycleDraft(cycleId: string, sessions: unknown[]) {
+export async function regenerateSkateCycleDraft(
+  cycleId: string,
+  targetStage: SkateProgressionTier,
+  focusCombinations: { trick_id: string; stance_id: SkateStance["id"] }[],
+  sessionsPerWeek: 2 | 3,
+  sessions: unknown[],
+) {
   const result = await getClient().rpc("regenerate_skate_cycle_draft", {
     p_cycle_id: cycleId,
+    p_target_stage: targetStage,
+    p_focus_combinations: focusCombinations,
+    p_sessions_per_week: sessionsPerWeek,
     p_sessions: sessions,
   });
   requireSuccess(result, "Could not rearrange cycle");
+}
+
+export async function appendSkateCycleSessions(cycleId: string, sessions: unknown[]) {
+  const result = await getClient().rpc("append_skate_cycle_sessions", {
+    p_cycle_id: cycleId,
+    p_sessions: sessions,
+  });
+  requireSuccess(result, "Could not generate the next training sessions");
 }
 
 export async function confirmSkateCycle(cycleId: string) {
@@ -388,12 +423,14 @@ export async function saveSkateProgressionStages(input: {
   trickId: string;
   stanceId: string;
   labelIds: string[];
+  stageTiers: SkateProgressionTier[];
   confirmStageChange: boolean;
 }) {
   const result = await getClient().rpc("save_skate_progression_stages", {
     p_trick_id: input.trickId,
     p_stance_id: input.stanceId,
     p_label_ids: input.labelIds,
+    p_stage_tiers: input.stageTiers,
     p_confirm_stage_change: input.confirmStageChange,
   });
   requireSuccess(result, "Could not save trick progression");
@@ -466,7 +503,7 @@ export async function saveSkateTrainingSettings(
   settings: SkateTrainingSettings,
 ) {
   const result = await getClient().from("skate_training_settings").update({
-    ...settings,
+    sessions_per_week: settings.sessions_per_week,
     updated_at: new Date().toISOString(),
   }).eq("user_id", userId).select("user_id").single();
   requireSuccess(result, "Could not save training settings");

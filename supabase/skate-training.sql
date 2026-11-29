@@ -54,9 +54,37 @@ create table if not exists public.skate_progression_stages (
   stance_id text not null references public.skate_stances(id) on delete restrict,
   label_id uuid not null references public.skate_level_labels(id) on delete cascade,
   position integer not null check (position > 0),
+  stage_tier text not null default 'beginner'
+    check (stage_tier in ('beginner', 'intermediate', 'advanced')),
   unique (user_id, trick_id, stance_id, position),
   unique (user_id, trick_id, stance_id, label_id)
 );
+
+do $$
+begin
+  if not exists (
+    select 1
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'skate_progression_stages'
+      and column_name = 'stage_tier'
+  ) then
+    alter table public.skate_progression_stages
+      add column stage_tier text not null default 'beginner';
+    update public.skate_progression_stages
+    set stage_tier = case
+      when position <= 5 then 'beginner'
+      when position <= 10 then 'intermediate'
+      else 'advanced'
+    end;
+  end if;
+end;
+$$;
+alter table public.skate_progression_stages
+  drop constraint if exists skate_progression_stages_stage_tier_check;
+alter table public.skate_progression_stages
+  add constraint skate_progression_stages_stage_tier_check
+  check (stage_tier in ('beginner', 'intermediate', 'advanced'));
 
 alter table public.skate_progression_stages
   drop constraint if exists skate_progression_stages_label_id_fkey;
@@ -69,9 +97,15 @@ create table if not exists public.skate_trick_stance_progress (
   trick_id uuid not null references public.skate_tricks(id) on delete restrict,
   stance_id text not null references public.skate_stances(id) on delete restrict,
   current_stage_id uuid references public.skate_progression_stages(id) on delete set null,
+  acquired boolean not null default false,
   updated_at timestamptz not null default now(),
   primary key (user_id, trick_id, stance_id)
 );
+alter table public.skate_trick_stance_progress
+  add column if not exists acquired boolean not null default false;
+update public.skate_trick_stance_progress
+set acquired = true
+where current_stage_id is not null and not acquired;
 
 create table if not exists public.skate_training_settings (
   user_id uuid primary key references auth.users(id) on delete cascade,
@@ -80,19 +114,35 @@ create table if not exists public.skate_training_settings (
   benchmark_landed integer not null default 3 check (
     benchmark_landed between 1 and attempts_per_set
   ),
+  sessions_per_week integer not null default 3 check (sessions_per_week between 2 and 3),
   updated_at timestamptz not null default now()
 );
+alter table public.skate_training_settings
+  add column if not exists sessions_per_week integer not null default 3
+  check (sessions_per_week between 2 and 3);
 
 create table if not exists public.skate_cycles (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
   meta_skill_id uuid not null references public.skate_meta_skills(id) on delete restrict,
   status text not null default 'draft' check (status in ('draft', 'active', 'completed')),
+  target_stage text check (target_stage in ('beginner', 'intermediate', 'advanced')),
+  sessions_per_week integer not null default 3 check (sessions_per_week between 2 and 3),
   eligible_combinations integer not null check (eligible_combinations >= 0),
   created_at timestamptz not null default now(),
   confirmed_at timestamptz,
   completed_at timestamptz
 );
+alter table public.skate_cycles
+  add column if not exists target_stage text;
+alter table public.skate_cycles
+  add column if not exists sessions_per_week integer not null default 3
+  check (sessions_per_week between 2 and 3);
+alter table public.skate_cycles
+  drop constraint if exists skate_cycles_target_stage_check;
+alter table public.skate_cycles
+  add constraint skate_cycles_target_stage_check
+  check (target_stage is null or target_stage in ('beginner', 'intermediate', 'advanced'));
 
 create table if not exists public.skate_cycle_eligible_combinations (
   cycle_id uuid not null references public.skate_cycles(id) on delete cascade,
@@ -138,6 +188,7 @@ create table if not exists public.skate_cycle_session_tricks (
   cycle_session_id uuid not null references public.skate_cycle_sessions(id) on delete cascade,
   superset text not null check (superset in ('A', 'B')),
   slot_number integer not null default 1 check (slot_number between 1 and 3),
+  practice_role text not null default 'focus' check (practice_role in ('focus', 'support')),
   stance_id text not null references public.skate_stances(id) on delete restrict,
   trick_id uuid references public.skate_tricks(id) on delete restrict,
   progression_stage_id uuid references public.skate_progression_stages(id) on delete set null,
@@ -149,6 +200,14 @@ create table if not exists public.skate_cycle_session_tricks (
     or trick_id is not null
   )
 );
+
+alter table public.skate_cycle_session_tricks
+  add column if not exists practice_role text not null default 'focus';
+alter table public.skate_cycle_session_tricks
+  drop constraint if exists skate_cycle_session_tricks_practice_role_check;
+alter table public.skate_cycle_session_tricks
+  add constraint skate_cycle_session_tricks_practice_role_check
+  check (practice_role in ('focus', 'support'));
 
 alter table public.skate_cycle_session_tricks
   add column if not exists slot_number integer not null default 1
@@ -192,6 +251,20 @@ create table if not exists public.skate_progression_history (
   cycle_session_trick_id uuid not null references public.skate_cycle_session_tricks(id) on delete restrict,
   advanced_at timestamptz not null default now()
 );
+
+update public.skate_trick_stance_progress progress
+set acquired = true
+where not progress.acquired
+  and (
+    progress.current_stage_id is not null
+    or exists (
+      select 1
+      from public.skate_progression_history history
+      where history.user_id = progress.user_id
+        and history.trick_id = progress.trick_id
+        and history.stance_id = progress.stance_id
+    )
+  );
 
 create table if not exists public.skate_cycle_session_drafts (
   id uuid primary key default gen_random_uuid(),
@@ -238,61 +311,6 @@ insert into public.skate_stances (id, sort_order)
 values ('Regular', 1), ('Switch', 2), ('Nollie', 3), ('Fakie', 4)
 on conflict (id) do update set sort_order = excluded.sort_order;
 
-do $$
-declare
-  obsolete_trick_ids uuid[];
-begin
-  select array_agg(trick.id)
-  into obsolete_trick_ids
-  from public.skate_tricks trick
-  where (trick.family_id = 'grinds' and trick.name in (
-      '50-50', '5-0', 'Nosegrind', 'Feeble', 'Smith', 'Crook'
-    ))
-    or (trick.family_id = 'slides' and trick.name in (
-      'Boardslide', 'Lipslide', 'Noseslide', 'Tailslide'
-    ));
-
-  if obsolete_trick_ids is not null then
-    if exists (
-      select 1
-      from public.skate_trick_stance_eligibility eligibility
-      where eligibility.trick_id = any(obsolete_trick_ids)
-        and not eligibility.eligible
-    ) or exists (
-      select 1
-      from public.skate_progression_stages stage
-      where stage.trick_id = any(obsolete_trick_ids)
-    ) or exists (
-      select 1
-      from public.skate_trick_stance_progress progress
-      where progress.trick_id = any(obsolete_trick_ids)
-        and progress.current_stage_id is not null
-    ) or exists (
-      select 1
-      from public.skate_cycle_eligible_combinations combination
-      where combination.trick_id = any(obsolete_trick_ids)
-    ) or exists (
-      select 1
-      from public.skate_cycle_session_tricks assignment
-      where assignment.trick_id = any(obsolete_trick_ids)
-    ) or exists (
-      select 1
-      from public.skate_progression_history history
-      where history.trick_id = any(obsolete_trick_ids)
-    ) then
-      raise exception 'Old unsided Grind/Slide tricks have user progress or cycle history. Resolve that data before replacing the catalog.';
-    end if;
-
-    delete from public.skate_trick_stance_eligibility
-    where trick_id = any(obsolete_trick_ids);
-    delete from public.skate_trick_stance_progress
-    where trick_id = any(obsolete_trick_ids);
-    delete from public.skate_tricks
-    where id = any(obsolete_trick_ids);
-  end if;
-end;
-$$;
-
 with seed(family_id, name, sort_order) as (
   values
     ('flatground', 'Ollie', 1),
@@ -337,14 +355,14 @@ on conflict (family_id, name) do update set sort_order = excluded.sort_order;
 
 do $$
 begin
-  if (select count(*) from public.skate_tricks) <> 35 then
-    raise exception 'The skate training catalog must contain exactly 35 tricks.';
+  if (select count(*) from public.skate_tricks) < 35 then
+    raise exception 'The skate training catalog is missing seeded tricks.';
   end if;
-  if (select count(*) from public.skate_tricks where family_id = 'grinds') <> 12 then
-    raise exception 'The skate training catalog must contain exactly 12 Grinds.';
+  if (select count(*) from public.skate_tricks where family_id = 'grinds') < 12 then
+    raise exception 'The skate training catalog is missing seeded Grinds.';
   end if;
-  if (select count(*) from public.skate_tricks where family_id = 'slides') <> 8 then
-    raise exception 'The skate training catalog must contain exactly 8 Slides.';
+  if (select count(*) from public.skate_tricks where family_id = 'slides') < 8 then
+    raise exception 'The skate training catalog is missing seeded Slides.';
   end if;
   if not exists (
     select 1
@@ -932,6 +950,55 @@ begin
     where id = p_cycle_id and user_id = current_user_id and status = 'draft'
     for update
   ) then raise exception 'The cycle draft was not found.'; end if;
+  if p_target_stage is null or p_target_stage not in ('beginner', 'intermediate', 'advanced')
+     or p_sessions_per_week is null or p_sessions_per_week not between 2 and 3
+     or jsonb_typeof(p_focus_combinations) is distinct from 'array'
+     or jsonb_array_length(coalesce(p_focus_combinations, '[]'::jsonb)) <> 3 then
+    raise exception 'Choose a target stage, three focus combinations, and two or three weekly sessions.';
+  end if;
+  if exists (
+    select 1
+    from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+    left join public.skate_trick_stance_eligibility eligibility
+      on eligibility.user_id = current_user_id
+      and eligibility.trick_id = focus.trick_id
+      and eligibility.stance_id = focus.stance_id
+      and eligibility.eligible
+    left join public.skate_trick_stance_progress progress
+      on progress.user_id = current_user_id
+      and progress.trick_id = focus.trick_id
+      and progress.stance_id = focus.stance_id
+    left join public.skate_progression_stages current_stage
+      on current_stage.id = progress.current_stage_id
+    where eligibility.trick_id is null
+       or coalesce(current_stage.stage_tier, 'beginner') <> p_target_stage
+       or not exists (
+         select 1 from public.skate_progression_stages target_level
+         where target_level.user_id = current_user_id
+           and target_level.trick_id = focus.trick_id
+           and target_level.stance_id = focus.stance_id
+           and target_level.stage_tier = p_target_stage
+           and (current_stage.id is not null or target_level.position > 0)
+           and (p_target_stage <> 'advanced'
+             or target_level.position > coalesce(current_stage.position, 0))
+       )
+       or (p_target_stage <> 'advanced' and not exists (
+         select 1 from public.skate_progression_stages later_level
+         where later_level.user_id = current_user_id
+           and later_level.trick_id = focus.trick_id
+           and later_level.stance_id = focus.stance_id
+           and case later_level.stage_tier
+             when 'beginner' then 1 when 'intermediate' then 2 else 3
+           end > case p_target_stage
+             when 'beginner' then 1 when 'intermediate' then 2 else 3
+           end
+       ))
+  ) or (
+    select count(distinct (trick_id, stance_id))
+    from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+  ) <> 3 then
+    raise exception 'Choose three eligible combinations at the target stage with a progression path to its completion.';
+  end if;
 
   delete from public.skate_cycle_eligible_combinations
   where cycle_id = p_cycle_id;
@@ -988,6 +1055,498 @@ begin
 end;
 $$;
 
+create or replace function public.write_focus_cycle_sessions(
+  p_cycle_id uuid,
+  p_sessions jsonb,
+  p_append boolean
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  first_session_number integer;
+  supplied_sessions integer;
+  expected_sessions integer;
+begin
+  if jsonb_typeof(p_sessions) is distinct from 'array'
+     or jsonb_array_length(coalesce(p_sessions, '[]'::jsonb)) = 0 then
+    raise exception 'Cycle sessions must be a non-empty array.';
+  end if;
+
+  if not p_append then
+    delete from public.skate_cycle_sessions where cycle_id = p_cycle_id;
+  elsif exists (
+    select 1 from public.skate_cycle_sessions
+    where cycle_id = p_cycle_id and status <> 'completed'
+  ) then
+    raise exception 'Finish all scheduled sessions before generating the next batch.';
+  end if;
+
+  select coalesce(max(session_number), 0) + 1
+  into first_session_number
+  from public.skate_cycle_sessions
+  where cycle_id = p_cycle_id;
+
+  select count(*) into supplied_sessions
+  from jsonb_to_recordset(p_sessions) as session(
+    session_number integer,
+    assignments jsonb
+  );
+  select sessions_per_week into expected_sessions
+  from public.skate_cycles
+  where id = p_cycle_id;
+  if supplied_sessions <> expected_sessions then
+    raise exception 'Generate exactly the configured number of weekly focus sessions.';
+  end if;
+  if (
+    select count(*) from public.skate_cycle_eligible_combinations
+    where cycle_id = p_cycle_id
+  ) <> 3 then
+    raise exception 'A focus cycle must contain exactly three focus combinations.';
+  end if;
+
+  if exists (
+    select 1
+    from jsonb_to_recordset(p_sessions) as session(
+      session_number integer,
+      assignments jsonb
+    )
+    where jsonb_typeof(session.assignments) is distinct from 'array'
+       or jsonb_array_length(coalesce(session.assignments, '[]'::jsonb)) <> 6
+  ) then
+    raise exception 'Each session must contain three focus and three supporting combinations.';
+  end if;
+
+  if exists (
+    select 1
+    from jsonb_to_recordset(p_sessions) as session(
+      session_number integer,
+      assignments jsonb
+    )
+    where session.session_number is null
+       or session.session_number < first_session_number
+  ) or (
+    select min(session_number) from jsonb_to_recordset(p_sessions)
+      as session(session_number integer)
+  ) <> first_session_number or (
+    select max(session_number) from jsonb_to_recordset(p_sessions)
+      as session(session_number integer)
+  ) <> first_session_number + supplied_sessions - 1
+     or supplied_sessions <> (
+       select count(distinct session_number)
+       from jsonb_to_recordset(p_sessions) as session(session_number integer)
+     ) then
+    raise exception 'Cycle session numbers must be consecutive.';
+  end if;
+
+  if exists (
+    with supplied_assignments as (
+      select
+        session.session_number,
+        assignment.superset,
+        assignment.slot_number,
+        assignment.practice_role,
+        assignment.stance_id,
+        assignment.trick_id
+      from jsonb_to_recordset(p_sessions) as session(
+        session_number integer,
+        assignments jsonb
+      )
+      cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+        superset text,
+        slot_number integer,
+        practice_role text,
+        stance_id text,
+        trick_id uuid
+      )
+    )
+    select 1
+    from supplied_assignments assignment
+    where assignment.superset is null
+       or assignment.slot_number is null
+       or assignment.practice_role is null
+       or assignment.stance_id is null
+       or assignment.superset not in ('A', 'B')
+       or assignment.slot_number not between 1 and 3
+       or assignment.practice_role not in ('focus', 'support')
+       or (assignment.superset = 'A' and assignment.practice_role <> 'focus')
+       or (assignment.superset = 'B' and assignment.practice_role <> 'support')
+       or assignment.stance_id not in ('Regular', 'Switch', 'Nollie', 'Fakie')
+       or assignment.trick_id is null
+    union all
+    select 1
+    from (
+      select session_number, superset, slot_number, count(*) as slots
+      from supplied_assignments
+      group by session_number, superset, slot_number
+    ) duplicated_slots
+    where slots <> 1
+    union all
+    select 1
+    from (
+      select
+        session_number,
+        count(*) filter (where practice_role = 'focus') as focus_count,
+        count(*) filter (where practice_role = 'support') as support_count,
+        count(distinct (trick_id, stance_id)) as distinct_combinations
+      from supplied_assignments
+      group by session_number
+    ) session_counts
+    where focus_count <> 3 or support_count <> 3 or distinct_combinations <> 6
+  ) then
+    raise exception 'Each session needs six unique eligible combinations in three focus and three support slots.';
+  end if;
+
+  if exists (
+    with supplied_assignments as (
+      select
+        session.session_number,
+        assignment.practice_role,
+        assignment.trick_id,
+        assignment.stance_id
+      from jsonb_to_recordset(p_sessions) as session(
+        session_number integer,
+        assignments jsonb
+      )
+      cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+        superset text,
+        slot_number integer,
+        practice_role text,
+        stance_id text,
+        trick_id uuid
+      )
+    )
+    select 1
+    from supplied_assignments assignment
+    left join public.skate_trick_stance_eligibility eligibility
+      on eligibility.user_id = (select user_id from public.skate_cycles where id = p_cycle_id)
+      and eligibility.trick_id = assignment.trick_id
+      and eligibility.stance_id = assignment.stance_id
+      and eligibility.eligible
+    where eligibility.trick_id is null
+    union all
+    select 1
+    from supplied_assignments assignment
+    left join public.skate_cycle_eligible_combinations focus
+      on focus.cycle_id = p_cycle_id
+      and focus.trick_id = assignment.trick_id
+      and focus.stance_id = assignment.stance_id
+    where (assignment.practice_role = 'focus' and focus.trick_id is null)
+       or (assignment.practice_role = 'support' and focus.trick_id is not null)
+  ) then
+    raise exception 'Focus slots must match the cycle focus, and support slots must be other eligible combinations.';
+  end if;
+
+  if exists (
+    with supplied_focus as (
+      select distinct assignment.trick_id, assignment.stance_id
+      from jsonb_to_recordset(p_sessions) as session(
+        session_number integer,
+        assignments jsonb
+      )
+      cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+        superset text,
+        slot_number integer,
+        practice_role text,
+        stance_id text,
+        trick_id uuid
+      )
+      where assignment.practice_role = 'focus'
+    )
+    select 1 from public.skate_cycle_eligible_combinations focus
+    where focus.cycle_id = p_cycle_id
+      and not exists (
+        select 1 from supplied_focus supplied
+        where supplied.trick_id = focus.trick_id and supplied.stance_id = focus.stance_id
+      )
+  ) then
+    raise exception 'Every session must include all three focus combinations.';
+  end if;
+
+  insert into public.skate_cycle_sessions (cycle_id, session_number)
+  select p_cycle_id, session.session_number
+  from jsonb_to_recordset(p_sessions) as session(
+    session_number integer,
+    assignments jsonb
+  )
+  order by session.session_number;
+
+  insert into public.skate_cycle_session_tricks (
+    cycle_session_id, superset, slot_number, practice_role, stance_id, trick_id,
+    progression_stage_id, progression_label_snapshot, next_stage_id, next_label_snapshot
+  )
+  select
+    cycle_session.id,
+    assignment.superset,
+    assignment.slot_number,
+    assignment.practice_role,
+    assignment.stance_id,
+    assignment.trick_id,
+    current_stage.id,
+    current_label.name,
+    next_stage.id,
+    next_label.name
+  from jsonb_to_recordset(p_sessions) as session(
+    session_number integer,
+    assignments jsonb
+  )
+  join public.skate_cycle_sessions cycle_session
+    on cycle_session.cycle_id = p_cycle_id
+    and cycle_session.session_number = session.session_number
+  cross join lateral jsonb_to_recordset(session.assignments) as assignment(
+    superset text,
+    slot_number integer,
+    practice_role text,
+    stance_id text,
+    trick_id uuid
+  )
+  left join public.skate_trick_stance_progress progress
+    on progress.user_id = (select user_id from public.skate_cycles where id = p_cycle_id)
+    and progress.trick_id = assignment.trick_id
+    and progress.stance_id = assignment.stance_id
+  left join public.skate_progression_stages current_stage
+    on current_stage.id = progress.current_stage_id
+  left join public.skate_level_labels current_label
+    on current_label.id = current_stage.label_id
+  left join lateral (
+    select stage.id, stage.label_id
+    from public.skate_progression_stages stage
+    where stage.user_id = (select user_id from public.skate_cycles where id = p_cycle_id)
+      and stage.trick_id = assignment.trick_id
+      and stage.stance_id = assignment.stance_id
+      and (current_stage.id is null or stage.position > current_stage.position)
+    order by stage.position
+    limit 1
+  ) next_stage on true
+  left join public.skate_level_labels next_label
+    on next_label.id = next_stage.label_id;
+end;
+$$;
+
+create or replace function public.create_skate_cycle_draft(
+  p_meta_skill_id uuid,
+  p_target_stage text,
+  p_focus_combinations jsonb,
+  p_sessions_per_week integer,
+  p_sessions jsonb
+)
+returns uuid
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  current_user_id uuid := auth.uid();
+  cycle_id uuid;
+begin
+  if current_user_id is null then raise exception 'Sign in is required.'; end if;
+  if p_target_stage is null or p_target_stage not in ('beginner', 'intermediate', 'advanced') then
+    raise exception 'Choose a valid progression target stage.';
+  end if;
+  if p_sessions_per_week is null or p_sessions_per_week not between 2 and 3 then
+    raise exception 'Choose two or three focus sessions per week.';
+  end if;
+  if jsonb_typeof(p_focus_combinations) is distinct from 'array'
+     or jsonb_array_length(coalesce(p_focus_combinations, '[]'::jsonb)) <> 3 then
+    raise exception 'A cycle needs exactly three focus combinations.';
+  end if;
+  if not exists (
+    select 1 from public.skate_meta_skills
+    where id = p_meta_skill_id and user_id = current_user_id
+  ) then raise exception 'Choose one of your meta-skills.'; end if;
+  if exists (
+    select 1 from public.skate_cycles
+    where user_id = current_user_id and status = 'active'
+  ) then raise exception 'Complete the active cycle before creating another.'; end if;
+  if exists (
+    select 1 from public.skate_cycles
+    where user_id = current_user_id and status = 'draft'
+  ) then raise exception 'Delete or regenerate the existing cycle draft first.'; end if;
+
+  if exists (
+    select 1
+    from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+    left join public.skate_trick_stance_eligibility eligibility
+      on eligibility.user_id = current_user_id
+      and eligibility.trick_id = focus.trick_id
+      and eligibility.stance_id = focus.stance_id
+      and eligibility.eligible
+    left join public.skate_trick_stance_progress progress
+      on progress.user_id = current_user_id
+      and progress.trick_id = focus.trick_id
+      and progress.stance_id = focus.stance_id
+    left join public.skate_progression_stages current_stage
+      on current_stage.id = progress.current_stage_id
+    where eligibility.trick_id is null
+       or coalesce(current_stage.stage_tier, 'beginner') <> p_target_stage
+       or not exists (
+         select 1
+         from public.skate_progression_stages target_level
+         where target_level.user_id = current_user_id
+           and target_level.trick_id = focus.trick_id
+           and target_level.stance_id = focus.stance_id
+           and target_level.stage_tier = p_target_stage
+           and (current_stage.id is not null or target_level.position > 0)
+           and (p_target_stage <> 'advanced'
+             or target_level.position > coalesce(current_stage.position, 0))
+       )
+       or (p_target_stage <> 'advanced' and not exists (
+         select 1
+         from public.skate_progression_stages later_level
+         where later_level.user_id = current_user_id
+           and later_level.trick_id = focus.trick_id
+           and later_level.stance_id = focus.stance_id
+           and case later_level.stage_tier
+             when 'beginner' then 1
+             when 'intermediate' then 2
+             else 3
+           end > case p_target_stage
+             when 'beginner' then 1
+             when 'intermediate' then 2
+             else 3
+           end
+       ))
+  ) or (
+    select count(distinct (trick_id, stance_id))
+    from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+  ) <> 3 then
+    raise exception 'Choose three eligible combinations at the target stage with a progression path to its completion.';
+  end if;
+
+  insert into public.skate_cycles (
+    user_id, meta_skill_id, target_stage, sessions_per_week, eligible_combinations
+  )
+  values (current_user_id, p_meta_skill_id, p_target_stage, p_sessions_per_week, 3)
+  returning id into cycle_id;
+
+  insert into public.skate_cycle_eligible_combinations (
+    cycle_id, trick_id, stance_id, progression_stage_id,
+    progression_label_snapshot, next_stage_id, next_label_snapshot
+  )
+  select
+    cycle_id,
+    focus.trick_id,
+    focus.stance_id,
+    current_stage.id,
+    current_label.name,
+    next_stage.id,
+    next_label.name
+  from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+  left join public.skate_trick_stance_progress progress
+    on progress.user_id = current_user_id
+    and progress.trick_id = focus.trick_id
+    and progress.stance_id = focus.stance_id
+  left join public.skate_progression_stages current_stage
+    on current_stage.id = progress.current_stage_id
+  left join public.skate_level_labels current_label
+    on current_label.id = current_stage.label_id
+  left join lateral (
+    select stage.id, stage.label_id
+    from public.skate_progression_stages stage
+    where stage.user_id = current_user_id
+      and stage.trick_id = focus.trick_id
+      and stage.stance_id = focus.stance_id
+      and (current_stage.id is null or stage.position > current_stage.position)
+    order by stage.position
+    limit 1
+  ) next_stage on true
+  left join public.skate_level_labels next_label
+    on next_label.id = next_stage.label_id;
+
+  perform public.write_focus_cycle_sessions(cycle_id, p_sessions, false);
+  return cycle_id;
+end;
+$$;
+
+create or replace function public.regenerate_skate_cycle_draft(
+  p_cycle_id uuid,
+  p_target_stage text,
+  p_focus_combinations jsonb,
+  p_sessions_per_week integer,
+  p_sessions jsonb
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  current_user_id uuid := auth.uid();
+begin
+  if current_user_id is null then raise exception 'Sign in is required.'; end if;
+  if not exists (
+    select 1 from public.skate_cycles
+    where id = p_cycle_id and user_id = current_user_id and status = 'draft'
+    for update
+  ) then raise exception 'The cycle draft was not found.'; end if;
+
+  delete from public.skate_cycle_eligible_combinations
+  where cycle_id = p_cycle_id;
+  insert into public.skate_cycle_eligible_combinations (
+    cycle_id, trick_id, stance_id, progression_stage_id,
+    progression_label_snapshot, next_stage_id, next_label_snapshot
+  )
+  select
+    p_cycle_id, focus.trick_id, focus.stance_id, current_stage.id,
+    current_label.name, next_stage.id, next_label.name
+  from jsonb_to_recordset(p_focus_combinations) as focus(trick_id uuid, stance_id text)
+  left join public.skate_trick_stance_progress progress
+    on progress.user_id = current_user_id
+    and progress.trick_id = focus.trick_id
+    and progress.stance_id = focus.stance_id
+  left join public.skate_progression_stages current_stage
+    on current_stage.id = progress.current_stage_id
+  left join public.skate_level_labels current_label
+    on current_label.id = current_stage.label_id
+  left join lateral (
+    select stage.id, stage.label_id
+    from public.skate_progression_stages stage
+    where stage.user_id = current_user_id
+      and stage.trick_id = focus.trick_id
+      and stage.stance_id = focus.stance_id
+      and (current_stage.id is null or stage.position > current_stage.position)
+    order by stage.position
+    limit 1
+  ) next_stage on true
+  left join public.skate_level_labels next_label
+    on next_label.id = next_stage.label_id;
+
+  update public.skate_cycles
+  set target_stage = p_target_stage,
+      sessions_per_week = p_sessions_per_week,
+      eligible_combinations = 3,
+      created_at = now()
+  where id = p_cycle_id and user_id = current_user_id;
+
+  perform public.write_focus_cycle_sessions(p_cycle_id, p_sessions, false);
+end;
+$$;
+
+create or replace function public.append_skate_cycle_sessions(
+  p_cycle_id uuid,
+  p_sessions jsonb
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if auth.uid() is null then raise exception 'Sign in is required.'; end if;
+  if not exists (
+    select 1 from public.skate_cycles
+    where id = p_cycle_id and user_id = auth.uid() and status = 'active'
+    for update
+  ) then raise exception 'The active cycle was not found.'; end if;
+  perform public.write_focus_cycle_sessions(p_cycle_id, p_sessions, true);
+end;
+$$;
+
+drop function if exists public.create_skate_cycle_draft(uuid, jsonb);
+drop function if exists public.regenerate_skate_cycle_draft(uuid, jsonb);
+
 create or replace function public.confirm_skate_cycle(p_cycle_id uuid)
 returns void
 language plpgsql
@@ -1007,6 +1566,7 @@ begin
     where cycle.id = p_cycle_id
       and cycle.user_id = current_user_id
       and cycle.status = 'draft'
+      and cycle.target_stage is not null
       and cycle.eligible_combinations > 0
       and exists (
         select 1 from public.skate_cycle_sessions session
@@ -1151,11 +1711,22 @@ begin
   if exists (
     select 1
     from jsonb_to_recordset(p_results) as result(assignment_id uuid, sets jsonb)
+    left join public.skate_cycle_session_tricks assignment
+      on assignment.id = result.assignment_id
+      and assignment.cycle_session_id = p_cycle_session_id
+    left join public.skate_cycle_sessions cycle_session
+      on cycle_session.id = p_cycle_session_id
+    left join public.skate_cycles cycle
+      on cycle.id = cycle_session.cycle_id
     where jsonb_typeof(result.sets) is distinct from 'array'
        or jsonb_array_length(case
             when jsonb_typeof(result.sets) = 'array' then result.sets
             else '[]'::jsonb
-          end) <> p_sets_per_trick
+          end) <> case
+            when cycle.target_stage is null then p_sets_per_trick
+            when assignment.practice_role = 'focus' then 3
+            else 2
+          end
   ) then
     raise exception 'Each trick needs the configured number of set results.';
   end if;
@@ -1173,10 +1744,20 @@ begin
     select 1
     from jsonb_to_recordset(p_results) as result(assignment_id uuid, sets jsonb)
     cross join lateral jsonb_array_elements(result.sets) as attempt(value)
+    left join public.skate_cycle_session_tricks assignment
+      on assignment.id = result.assignment_id
+      and assignment.cycle_session_id = p_cycle_session_id
+    left join public.skate_cycle_sessions cycle_session
+      on cycle_session.id = p_cycle_session_id
+    left join public.skate_cycles cycle
+      on cycle.id = cycle_session.cycle_id
     where case
       when attempt.value::text ~ '^[0-9]+$' then attempt.value::text::integer
       else -1
-    end not between 0 and p_attempts_per_set
+    end not between 0 and case
+      when cycle.target_stage is null then p_attempts_per_set
+      else 5
+    end
   ) then
     raise exception 'Landed attempts must be within the configured attempt count.';
   end if;
@@ -1262,11 +1843,11 @@ as $$
 declare
   current_user_id uuid := auth.uid();
   current_cycle_id uuid;
+  target_stage text;
   session_number integer;
   settings public.skate_training_settings%rowtype;
   new_practice_id uuid;
   progression record;
-  current_stage_id uuid;
   advancements integer := 0;
   total_landed integer := 0;
   cycle_is_complete boolean := false;
@@ -1276,8 +1857,8 @@ begin
     raise exception 'Session duration must be between 1 and 600 minutes.';
   end if;
 
-  select cycle_session.cycle_id, cycle_session.session_number
-  into current_cycle_id, session_number
+  select cycle_session.cycle_id, cycle_session.session_number, cycle.target_stage
+  into current_cycle_id, session_number, target_stage
   from public.skate_cycle_sessions cycle_session
   join public.skate_cycles cycle on cycle.id = cycle_session.cycle_id
   where cycle_session.id = p_cycle_session_id
@@ -1321,7 +1902,7 @@ begin
     new_practice_id,
     result.assignment_id,
     attempt.ordinality::integer,
-    settings.attempts_per_set,
+    case when target_stage is null then settings.attempts_per_set else 5 end,
     attempt.value::text::integer
   from jsonb_to_recordset(p_results) as result(assignment_id uuid, sets jsonb)
   cross join lateral jsonb_array_elements(result.sets)
@@ -1336,36 +1917,78 @@ begin
       assignment.id as assignment_id,
       assignment.trick_id,
       assignment.stance_id,
-      assignment.progression_stage_id,
-      assignment.progression_label_snapshot,
-      assignment.next_stage_id,
-      assignment.next_label_snapshot,
-      count(*) filter (where set_result.landed >= settings.benchmark_landed) as passed_sets
+      assignment.practice_role,
+      progress.current_stage_id,
+      progress.acquired,
+      current_stage.position as current_position,
+      current_stage.stage_tier as current_tier,
+      current_label.name as current_label,
+      next_stage.id as next_stage_id,
+      next_label.name as next_label,
+      count(*) filter (where set_result.landed >=
+        case when target_stage is null then settings.benchmark_landed else 3 end
+      ) as passed_sets,
+      coalesce(sum(set_result.landed), 0)::integer as landed_total
     from public.skate_cycle_session_tricks assignment
     join public.skate_set_results set_result
       on set_result.cycle_session_trick_id = assignment.id
       and set_result.practice_session_id = new_practice_id
+    left join public.skate_trick_stance_progress progress
+      on progress.user_id = current_user_id
+      and progress.trick_id = assignment.trick_id
+      and progress.stance_id = assignment.stance_id
+    left join public.skate_progression_stages current_stage
+      on current_stage.id = progress.current_stage_id
+    left join public.skate_level_labels current_label
+      on current_label.id = current_stage.label_id
+    left join lateral (
+      select stage.id, stage.label_id
+      from public.skate_progression_stages stage
+      where stage.user_id = current_user_id
+        and stage.trick_id = assignment.trick_id
+        and stage.stance_id = assignment.stance_id
+        and (current_stage.id is null or stage.position > current_stage.position)
+      order by stage.position
+      limit 1
+    ) next_stage on true
+    left join public.skate_level_labels next_label
+      on next_label.id = next_stage.label_id
     where assignment.cycle_session_id = p_cycle_session_id
       and assignment.trick_id is not null
     group by
-      assignment.id, assignment.trick_id, assignment.stance_id,
-      assignment.progression_stage_id, assignment.progression_label_snapshot,
-      assignment.next_stage_id, assignment.next_label_snapshot
-    having count(*) filter (where set_result.landed >= settings.benchmark_landed)
-      >= ceil(settings.sets_per_trick * 2.0 / 3.0)
+      assignment.id, assignment.trick_id, assignment.stance_id, assignment.practice_role,
+      progress.current_stage_id, progress.acquired, current_stage.position,
+      current_stage.stage_tier, current_label.name,
+      next_stage.id, next_label.name
   loop
-    select progress.current_stage_id into current_stage_id
-    from public.skate_trick_stance_progress progress
-    where progress.user_id = current_user_id
-      and progress.trick_id = progression.trick_id
-      and progress.stance_id = progression.stance_id
-    for update;
-
-    if current_stage_id = progression.progression_stage_id
+    if progression.practice_role = 'focus'
+       and (target_stage is null or progression.current_stage_id is null
+         or case target_stage
+           when 'advanced' then progression.current_position < (
+             select max(stage.position)
+             from public.skate_progression_stages stage
+             where stage.user_id = current_user_id
+               and stage.trick_id = progression.trick_id
+               and stage.stance_id = progression.stance_id
+           )
+           else case progression.current_tier
+             when 'beginner' then 1
+             when 'intermediate' then 2
+             else 3
+           end <= case target_stage
+             when 'beginner' then 1
+             when 'intermediate' then 2
+             else 3
+           end
+         end)
+       and progression.passed_sets >= case when target_stage is null
+         then ceil(settings.sets_per_trick * 2.0 / 3.0)::integer
+         else 2
+       end
        and progression.next_stage_id is not null
-       and progression.next_label_snapshot is not null then
+       and progression.next_label is not null then
       update public.skate_trick_stance_progress
-      set current_stage_id = progression.next_stage_id, updated_at = now()
+      set current_stage_id = progression.next_stage_id, acquired = true, updated_at = now()
       where user_id = current_user_id
         and trick_id = progression.trick_id
         and stance_id = progression.stance_id;
@@ -1376,7 +1999,29 @@ begin
       )
       values (
         current_user_id, progression.trick_id, progression.stance_id,
-        progression.progression_label_snapshot, progression.next_label_snapshot,
+        progression.current_label, progression.next_label,
+        new_practice_id, progression.assignment_id
+      );
+      advancements := advancements + 1;
+    elsif target_stage is not null
+       and progression.practice_role = 'support'
+       and progression.current_stage_id is null
+       and not coalesce(progression.acquired, false)
+       and progression.landed_total >= 3
+       then
+      update public.skate_trick_stance_progress
+      set current_stage_id = progression.next_stage_id, acquired = true, updated_at = now()
+      where user_id = current_user_id
+        and trick_id = progression.trick_id
+        and stance_id = progression.stance_id;
+
+      insert into public.skate_progression_history (
+        user_id, trick_id, stance_id, from_label, to_label,
+        practice_session_id, cycle_session_trick_id
+      )
+      values (
+        current_user_id, progression.trick_id, progression.stance_id,
+        null, coalesce(progression.next_label, 'Level 1 (unassigned)'),
         new_practice_id, progression.assignment_id
       );
       advancements := advancements + 1;
@@ -1389,10 +2034,47 @@ begin
   delete from public.skate_cycle_session_drafts
   where cycle_session_id = p_cycle_session_id and user_id = current_user_id;
 
-  select not exists (
-    select 1 from public.skate_cycle_sessions
-    where cycle_id = current_cycle_id and status <> 'completed'
-  ) into cycle_is_complete;
+  if target_stage is null then
+    select not exists (
+      select 1 from public.skate_cycle_sessions
+      where cycle_id = current_cycle_id and status <> 'completed'
+    ) into cycle_is_complete;
+  else
+    select not exists (
+      select 1
+      from public.skate_cycle_eligible_combinations focus
+      left join public.skate_trick_stance_progress progress
+        on progress.user_id = current_user_id
+        and progress.trick_id = focus.trick_id
+        and progress.stance_id = focus.stance_id
+      left join public.skate_progression_stages current_stage
+        on current_stage.id = progress.current_stage_id
+      where focus.cycle_id = current_cycle_id
+        and case target_stage
+          when 'advanced' then
+            current_stage.id is null
+            or current_stage.position < (
+              select max(stage.position)
+              from public.skate_progression_stages stage
+              where stage.user_id = current_user_id
+                and stage.trick_id = focus.trick_id
+                and stage.stance_id = focus.stance_id
+            )
+          else
+            current_stage.id is null
+            or case current_stage.stage_tier
+              when 'beginner' then 1
+              when 'intermediate' then 2
+              else 3
+            end <= case target_stage
+              when 'beginner' then 1
+              when 'intermediate' then 2
+              else 3
+            end
+        end
+    ) into cycle_is_complete;
+  end if;
+
   if cycle_is_complete then
     update public.skate_cycles
     set status = 'completed', completed_at = now()
@@ -1450,6 +2132,7 @@ declare
   requested_labels uuid[] := coalesce(p_label_ids, '{}'::uuid[]);
   existing_labels uuid[];
   current_stage_id uuid;
+  current_acquired boolean;
   current_label_id uuid;
   current_position integer;
   next_current_stage_id uuid;
@@ -1487,7 +2170,8 @@ begin
   existing_labels := coalesce(existing_labels, '{}'::uuid[]);
   sequence_changed := existing_labels is distinct from requested_labels;
 
-  select progress.current_stage_id into current_stage_id
+  select progress.current_stage_id, progress.acquired
+  into current_stage_id, current_acquired
   from public.skate_trick_stance_progress progress
   where progress.user_id = current_user_id
     and progress.trick_id = p_trick_id
@@ -1554,7 +2238,7 @@ begin
       and stage.trick_id = p_trick_id
       and stage.stance_id = p_stance_id
       and stage.label_id = current_label_id;
-  elsif cardinality(requested_labels) > 0 then
+  elsif cardinality(requested_labels) > 0 and current_acquired then
     select stage.id into next_current_stage_id
     from public.skate_progression_stages stage
     where stage.user_id = current_user_id
@@ -1576,27 +2260,214 @@ begin
 end;
 $$;
 
+create or replace function public.save_skate_progression_stages(
+  p_trick_id uuid,
+  p_stance_id text,
+  p_label_ids uuid[],
+  p_stage_tiers text[],
+  p_confirm_stage_change boolean default false
+)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  current_user_id uuid := auth.uid();
+  requested_labels uuid[] := coalesce(p_label_ids, '{}'::uuid[]);
+  requested_tiers text[] := coalesce(p_stage_tiers, '{}'::text[]);
+  existing_labels uuid[];
+  existing_tiers text[];
+  current_stage_id uuid;
+  current_acquired boolean;
+  current_label_id uuid;
+  current_position integer;
+  next_current_stage_id uuid;
+  sequence_changed boolean;
+  active_stage_affected boolean := false;
+  active_cycle_uses_sequence boolean;
+  old_current_index integer;
+  new_current_index integer;
+begin
+  if current_user_id is null then raise exception 'Sign in is required.'; end if;
+  if not exists (select 1 from public.skate_tricks where id = p_trick_id) then
+    raise exception 'The trick was not found.';
+  end if;
+  if not exists (select 1 from public.skate_stances where id = p_stance_id) then
+    raise exception 'Choose a valid stance.';
+  end if;
+  if cardinality(requested_labels) <> cardinality(requested_tiers) then
+    raise exception 'Every level label needs a progression stage.';
+  end if;
+  if cardinality(requested_labels) <> (
+    select count(distinct label_id) from unnest(requested_labels) as labels(label_id)
+  ) then raise exception 'A progression cannot use the same label more than once.'; end if;
+  if exists (
+    select 1
+    from unnest(requested_labels) as requested(label_id)
+    left join public.skate_level_labels label
+      on label.id = requested.label_id and label.user_id = current_user_id
+    where label.id is null
+  ) then raise exception 'A progression label was not found for this account.'; end if;
+  if exists (
+    select 1
+    from unnest(requested_tiers) with ordinality as current_tier(tier, position)
+    join unnest(requested_tiers) with ordinality as previous_tier(tier, position)
+      on previous_tier.position < current_tier.position
+    where case previous_tier.tier
+        when 'beginner' then 1 when 'intermediate' then 2 when 'advanced' then 3
+        else 0
+      end > case current_tier.tier
+        when 'beginner' then 1 when 'intermediate' then 2 when 'advanced' then 3
+        else 0
+      end
+       or current_tier.tier is null
+       or current_tier.tier not in ('beginner', 'intermediate', 'advanced')
+  ) then raise exception 'Progression labels must remain ordered Beginner, Intermediate, then Advanced.'; end if;
+  if exists (
+    select 1 from unnest(requested_tiers) as requested(tier)
+    where requested.tier is null
+       or requested.tier not in ('beginner', 'intermediate', 'advanced')
+  ) then raise exception 'Choose a valid progression stage for every label.'; end if;
+
+  select
+    array_agg(stage.label_id order by stage.position),
+    array_agg(stage.stage_tier order by stage.position)
+  into existing_labels, existing_tiers
+  from public.skate_progression_stages stage
+  where stage.user_id = current_user_id
+    and stage.trick_id = p_trick_id
+    and stage.stance_id = p_stance_id;
+  existing_labels := coalesce(existing_labels, '{}'::uuid[]);
+  existing_tiers := coalesce(existing_tiers, '{}'::text[]);
+  sequence_changed := existing_labels is distinct from requested_labels
+    or existing_tiers is distinct from requested_tiers;
+
+  select progress.current_stage_id, progress.acquired
+  into current_stage_id, current_acquired
+  from public.skate_trick_stance_progress progress
+  where progress.user_id = current_user_id
+    and progress.trick_id = p_trick_id
+    and progress.stance_id = p_stance_id
+  for update;
+  if not found then raise exception 'Trick progression was not initialized.'; end if;
+
+  select stage.label_id, stage.position
+  into current_label_id, current_position
+  from public.skate_progression_stages stage
+  where stage.id = current_stage_id and stage.user_id = current_user_id;
+
+  if sequence_changed and current_label_id is not null then
+    old_current_index := array_position(existing_labels, current_label_id);
+    new_current_index := array_position(requested_labels, current_label_id);
+    active_stage_affected := new_current_index is null
+      or old_current_index is distinct from new_current_index
+      or existing_labels[old_current_index + 1]
+        is distinct from requested_labels[new_current_index + 1]
+      or existing_tiers[old_current_index]
+        is distinct from requested_tiers[new_current_index];
+  end if;
+
+  select exists (
+    select 1
+    from public.skate_cycles cycle
+    join public.skate_cycle_sessions cycle_session on cycle_session.cycle_id = cycle.id
+    join public.skate_cycle_session_tricks assignment
+      on assignment.cycle_session_id = cycle_session.id
+    where cycle.user_id = current_user_id
+      and cycle.status = 'active'
+      and assignment.trick_id = p_trick_id
+      and assignment.stance_id = p_stance_id
+  ) into active_cycle_uses_sequence;
+
+  if sequence_changed
+     and (active_stage_affected or active_cycle_uses_sequence)
+     and not coalesce(p_confirm_stage_change, false) then
+    raise exception 'This change affects the active progression or focus cycle. Confirm the change to continue.';
+  end if;
+
+  update public.skate_progression_stages
+  set position = position + 100000
+  where user_id = current_user_id
+    and trick_id = p_trick_id
+    and stance_id = p_stance_id;
+
+  delete from public.skate_progression_stages stage
+  where stage.user_id = current_user_id
+    and stage.trick_id = p_trick_id
+    and stage.stance_id = p_stance_id
+    and not (stage.label_id = any(requested_labels));
+
+  insert into public.skate_progression_stages (
+    user_id, trick_id, stance_id, label_id, position, stage_tier
+  )
+  select
+    current_user_id,
+    p_trick_id,
+    p_stance_id,
+    requested.label_id,
+    requested.position::integer,
+    requested.tier
+  from unnest(requested_labels, requested_tiers) with ordinality
+    as requested(label_id, tier, position)
+  on conflict (user_id, trick_id, stance_id, label_id) do update
+  set position = excluded.position, stage_tier = excluded.stage_tier;
+
+  if current_label_id is not null and current_label_id = any(requested_labels) then
+    select stage.id into next_current_stage_id
+    from public.skate_progression_stages stage
+    where stage.user_id = current_user_id
+      and stage.trick_id = p_trick_id
+      and stage.stance_id = p_stance_id
+      and stage.label_id = current_label_id;
+  elsif cardinality(requested_labels) > 0 and current_acquired then
+    select stage.id into next_current_stage_id
+    from public.skate_progression_stages stage
+    where stage.user_id = current_user_id
+      and stage.trick_id = p_trick_id
+      and stage.stance_id = p_stance_id
+      and stage.position = greatest(
+        1,
+        least(coalesce(current_position, 1), cardinality(requested_labels))
+      );
+  else
+    next_current_stage_id := null;
+  end if;
+
+  update public.skate_trick_stance_progress
+  set current_stage_id = next_current_stage_id, updated_at = now()
+  where user_id = current_user_id
+    and trick_id = p_trick_id
+    and stance_id = p_stance_id;
+end;
+$$;
+
+drop function if exists public.save_skate_progression_stages(uuid, text, uuid[], boolean);
+
 revoke all on function public.seed_skate_training_user(uuid) from public;
 revoke all on function public.handle_new_skate_training_user() from public;
 revoke all on function public.write_skate_cycle_sessions(uuid, jsonb) from public;
+revoke all on function public.write_focus_cycle_sessions(uuid, jsonb, boolean) from public;
 revoke all on function public.validate_skate_session_results(uuid, uuid, jsonb, integer, integer) from public;
-revoke all on function public.create_skate_cycle_draft(uuid, jsonb) from public;
-revoke all on function public.regenerate_skate_cycle_draft(uuid, jsonb) from public;
+revoke all on function public.create_skate_cycle_draft(uuid, text, jsonb, integer, jsonb) from public;
+revoke all on function public.regenerate_skate_cycle_draft(uuid, text, jsonb, integer, jsonb) from public;
+revoke all on function public.append_skate_cycle_sessions(uuid, jsonb) from public;
 revoke all on function public.confirm_skate_cycle(uuid) from public;
 revoke all on function public.delete_skate_cycle_draft(uuid) from public;
 revoke all on function public.delete_unused_skate_cycle(uuid) from public;
 revoke all on function public.save_skate_session_draft(uuid, jsonb, integer, text) from public;
 revoke all on function public.complete_skate_session(uuid, integer, text, jsonb) from public;
 revoke all on function public.set_skate_trick_eligibility(uuid, boolean) from public;
-revoke all on function public.save_skate_progression_stages(uuid, text, uuid[], boolean) from public;
-grant execute on function public.create_skate_cycle_draft(uuid, jsonb) to authenticated;
-grant execute on function public.regenerate_skate_cycle_draft(uuid, jsonb) to authenticated;
+revoke all on function public.save_skate_progression_stages(uuid, text, uuid[], text[], boolean) from public;
+grant execute on function public.create_skate_cycle_draft(uuid, text, jsonb, integer, jsonb) to authenticated;
+grant execute on function public.regenerate_skate_cycle_draft(uuid, text, jsonb, integer, jsonb) to authenticated;
+grant execute on function public.append_skate_cycle_sessions(uuid, jsonb) to authenticated;
 grant execute on function public.confirm_skate_cycle(uuid) to authenticated;
 grant execute on function public.delete_skate_cycle_draft(uuid) to authenticated;
 grant execute on function public.delete_unused_skate_cycle(uuid) to authenticated;
 grant execute on function public.save_skate_session_draft(uuid, jsonb, integer, text) to authenticated;
 grant execute on function public.complete_skate_session(uuid, integer, text, jsonb) to authenticated;
 grant execute on function public.set_skate_trick_eligibility(uuid, boolean) to authenticated;
-grant execute on function public.save_skate_progression_stages(uuid, text, uuid[], boolean) to authenticated;
+grant execute on function public.save_skate_progression_stages(uuid, text, uuid[], text[], boolean) to authenticated;
 
 notify pgrst, 'reload schema';

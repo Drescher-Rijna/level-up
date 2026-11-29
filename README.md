@@ -33,7 +33,9 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=your-supabase-anon-key
 
 ## Supabase setup
 
-Apply [`supabase/schema.sql`](./supabase/schema.sql) for the workout and recovery tables, then apply [`supabase/skate-training.sql`](./supabase/skate-training.sql) for the skate training catalog, user data model, cycle/session RPCs, signup seeding, and Row Level Security policies. The skate migration backfills existing Auth users and replaces the previous unsided Grind/Slide seed records. It stops rather than deleting those records if they have disabled eligibility, progression, or cycle/history data.
+Apply [`supabase/schema.sql`](./supabase/schema.sql) for the workout and recovery tables, then apply [`supabase/skate-training.sql`](./supabase/skate-training.sql) for the skate training catalog, user data model, cycle/session RPCs, signup seeding, and Row Level Security policies. Reapplying the skate SQL adds the focus-cycle fields without deleting progression, practice, or cycle history, and retains legacy trick catalogue entries. Existing progression rows are assigned Beginner at positions 1–5, Intermediate at 6–10, and Advanced at 11+ once; afterward each trick/stance can have any number of labels, ordered within its assigned tier. New focus blocks default to three sessions per week, configurable to two in Settings. Existing active cycles remain legacy cycles and keep their original completion behavior; existing drafts must be regenerated into the focus-block format before confirmation.
+
+Each focus block repeats three focus trick/stance combinations alongside three rotating support combinations. Focus work uses three sets of five attempts and advances one level after two sets reach three landed attempts; support work uses two sets of five and only unlocks an unacquired combination after three total landed attempts. A block completes on progression stage, not session count.
 
 The older [`supabase/skate-progression.sql`](./supabase/skate-progression.sql) tables are retained for existing records, but the current skate interface uses the new skate-training schema.
 
