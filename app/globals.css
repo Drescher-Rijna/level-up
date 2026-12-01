@@ -3196,7 +3196,8 @@ a {
   backdrop-filter: blur(18px);
 }
 
-.skate-section-nav button {
+.skate-section-nav button,
+.skate-section-nav a {
   display: flex;
   min-width: 0;
   min-height: 54px;
@@ -3210,6 +3211,7 @@ a {
   color: #929b8f;
   font-size: 10px;
   font-weight: 750;
+  text-decoration: none;
 }
 
 .skate-section-nav button.is-active {
@@ -4403,7 +4405,8 @@ a {
     padding-top: 82px;
   }
 
-  .skate-section-nav button {
+  .skate-section-nav button,
+  .skate-section-nav a {
     min-height: 48px;
     flex-direction: row;
     gap: 8px;

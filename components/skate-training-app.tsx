@@ -2,12 +2,14 @@
 
 import type { User } from "@supabase/supabase-js";
 import type { FormEvent } from "react";
+import Link from "next/link";
 import {
   Activity,
   ArrowDown,
   ArrowRight,
   ArrowUp,
   Check,
+  Dumbbell,
   LogOut,
   Minus,
   Plus,
@@ -885,6 +887,10 @@ export default function SkateTrainingApp({
               <span>{label}</span>
             </button>
           ))}
+          <Link href="/workouts" aria-label="Workouts">
+            <Dumbbell size={18} />
+            <span>Workout</span>
+          </Link>
         </nav>
 
         {errorMessage ? <p className="skate-error" role="alert">{errorMessage}</p> : null}
